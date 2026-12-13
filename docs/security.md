@@ -12,7 +12,7 @@ The following are enabled and hardened out of the box. You should not disable th
 
 **Clock skew.** JWT validation clock skew defaults to zero. This prevents tokens from being valid beyond their stated expiry due to clock drift. Only increase this if your deployment has unavoidable clock drift.
 
-**Account lockout.** Accounts lock after 5 failed login attempts for 15 minutes. Adjust `LockoutOptions` if needed, but do not disable.
+**Account lockout.** Accounts lock after 5 failed login attempts for 15 minutes by default (`LockoutOptions.Mode = LockoutMode.Fixed`). Set `Mode = LockoutMode.Progressive` to instead escalate the lockout duration on each repeat cycle (starting from `ProgressiveBaseDuration`, doubling each time, capped at `ProgressiveMaxDuration`) — this closes a mass-account-lockout risk the fixed mode has: with known valid emails (e.g. from a staff directory), an attacker needs only 5 wrong guesses per account to lock out every one of them for the full fixed duration. Progressive mode keeps the first lockout brief and only escalates against a genuinely sustained, repeated attack on the same account. Either mode: do not disable lockout outright.
 
 **IP rate limiting.** After 100 failed attempts from a `/16` IP block within 10 minutes, that block is locked out for 15 minutes. This is enabled by default (`IpRateLimit.Enabled = true`).
 
@@ -149,3 +149,12 @@ Endpoints marked with `[RequiresStepUp]` require an `X-Step-Up-Token` header con
 3. POST /api/bedrock/2fa/disable
    X-Step-Up-Token: <stepUpToken>
 ```
+
+**Conditional step-up on account-wide actions.** `change-password` and `DELETE /account` (self-deletion)
+are reachable by every account, not just MFA-enabled ones — an unconditional `[RequiresStepUp]` on either
+would make them permanently unreachable for any account without MFA, since step-up itself requires MFA
+to initiate. Both are instead marked `[RequiresStepUpIfMfaEnabled]`: MFA-enabled accounts must present a
+step-up token exactly like any other `[RequiresStepUp]` endpoint; accounts without MFA fall back to
+their existing base check (current password) unchanged. `DELETE /account` additionally now requires the
+current password in its request body for every account, regardless of MFA — previously it needed nothing
+but a valid access token.

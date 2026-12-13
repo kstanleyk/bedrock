@@ -1,5 +1,6 @@
 using Crestacle.Bedrock.Core.Entities;
 using Crestacle.Bedrock.Core.Enumerations;
+using Crestacle.Bedrock.Core.Options;
 using Crestacle.Bedrock.Tests.Integration.Infrastructure.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
@@ -35,8 +36,9 @@ public sealed class PostgresConcurrencyTests
         var copyInCtx1 = await db1.UserCredentials.FirstAsync(c => c.Id == credential.Id);
         var copyInCtx2 = await db2.UserCredentials.FirstAsync(c => c.Id == credential.Id);
 
-        copyInCtx1.RecordFailedLogin(maxAttempts: 99, lockoutDuration: TimeSpan.FromMinutes(1));
-        copyInCtx2.RecordFailedLogin(maxAttempts: 99, lockoutDuration: TimeSpan.FromMinutes(1));
+        var neverLocks = new LockoutOptions { MaxFailedAttempts = 99, Duration = TimeSpan.FromMinutes(1) };
+        copyInCtx1.RecordFailedLogin(neverLocks);
+        copyInCtx2.RecordFailedLogin(neverLocks);
 
         // First writer wins.
         await db1.SaveChangesAsync();

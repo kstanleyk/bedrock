@@ -1,4 +1,5 @@
 using Crestacle.Bedrock.Core.Enumerations;
+using Crestacle.Bedrock.Core.Options;
 
 namespace Crestacle.Bedrock.Core.Entities;
 
@@ -45,6 +46,15 @@ public sealed class UserCredential
 
     /// <summary>UTC end of lockout window; null means not locked.</summary>
     public DateTime? LockoutEnd { get; private set; }
+
+    /// <summary>
+    /// Count of consecutive timed lockout cycles (via <see cref="RecordFailedLogin"/>) since the
+    /// last successful login or admin unlock. Incremented regardless of lockout mode, but only
+    /// consulted to compute the escalating duration in
+    /// <see cref="Enumerations.LockoutMode.Progressive"/> mode — harmless and otherwise unread in
+    /// <see cref="Enumerations.LockoutMode.Fixed"/> mode.
+    /// </summary>
+    public int LockoutCycles { get; private set; }
 
     /// <summary>
     /// True when the active lockout was set by an administrator via <see cref="AdminLock"/>
@@ -120,22 +130,44 @@ public sealed class UserCredential
 
     /// <summary>
     /// Increments the failed login counter; locks the account when the threshold is reached.
+    /// On <paramref name="options"/>.<see cref="LockoutOptions.Mode"/> ==
+    /// <see cref="LockoutMode.Progressive"/>, each repeat lockout cycle (one that starts a fresh
+    /// count of failures, i.e. the account was previously locked and either expired or was reset)
+    /// doubles the previous lockout duration instead of repeating the same flat
+    /// <see cref="LockoutOptions.Duration"/> — see <see cref="LockoutMode.Progressive"/>'s own
+    /// remarks for why. <see cref="FailedLoginAttempts"/> resets to 0 the moment a lockout is
+    /// triggered (not just on success), so the next cycle requires a fresh
+    /// <see cref="LockoutOptions.MaxFailedAttempts"/> failures rather than re-locking on the very
+    /// next wrong guess once the previous lockout window expires.
     /// </summary>
-    public void RecordFailedLogin(int maxAttempts, TimeSpan lockoutDuration)
+    public void RecordFailedLogin(LockoutOptions options)
     {
         FailedLoginAttempts++;
-        if (FailedLoginAttempts >= maxAttempts)
+        if (FailedLoginAttempts >= options.MaxFailedAttempts)
         {
-            LockoutEnd = DateTime.UtcNow.Add(lockoutDuration);
+            FailedLoginAttempts = 0;
+            LockoutCycles++;
+            LockoutEnd = DateTime.UtcNow.Add(ComputeLockoutDuration(options));
             Status = AccountStatus.Locked;
         }
         UpdatedAt = DateTime.UtcNow;
+    }
+
+    private TimeSpan ComputeLockoutDuration(LockoutOptions options)
+    {
+        if (options.Mode != LockoutMode.Progressive)
+            return options.Duration;
+
+        var scaledTicks = options.ProgressiveBaseDuration.Ticks * Math.Pow(2, Math.Max(0, LockoutCycles - 1));
+        var cappedTicks = Math.Min(scaledTicks, options.ProgressiveMaxDuration.Ticks);
+        return TimeSpan.FromTicks((long)cappedTicks);
     }
 
     /// <summary>Resets the failed login counter and clears any active lockout.</summary>
     public void RecordSuccessfulLogin()
     {
         FailedLoginAttempts = 0;
+        LockoutCycles = 0;
         LockoutEnd = null;
         IsAdminLocked = false;
         if (Status == AccountStatus.Locked)
@@ -243,6 +275,7 @@ public sealed class UserCredential
         LockoutEnd = null;
         IsAdminLocked = false;
         FailedLoginAttempts = 0;
+        LockoutCycles = 0;
         if (Status == AccountStatus.Locked)
             Status = AccountStatus.Active;
         UpdatedAt = DateTime.UtcNow;

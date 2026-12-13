@@ -234,6 +234,15 @@ internal sealed partial class CredentialService : ICredentialService
         await _eventPublisher.PublishAsync(new PasswordChangedEvent(userId, DateTime.UtcNow), ct);
     }
 
+    public async Task VerifyCurrentPasswordAsync(Guid userId, string password, CancellationToken ct = default)
+    {
+        var credential = await _credentialRepo.GetByUserIdAsync(userId, ct)
+            ?? throw new BedrockValidationException("User not found.");
+
+        if (!_hasher.Verify(password, credential.PasswordHash))
+            throw new BedrockValidationException("Current password is incorrect.");
+    }
+
     public async Task RequestPasswordResetAsync(string email, CancellationToken ct = default)
     {
         var credential = await _credentialRepo.GetByEmailAsync(email, ct);
@@ -376,7 +385,7 @@ internal sealed partial class CredentialService : ICredentialService
         if (!_hasher.Verify(password, credential.PasswordHash))
         {
             await IncrementIpFailCountAsync(ip, ct);
-            credential.RecordFailedLogin(_options.Lockout.MaxFailedAttempts, _options.Lockout.Duration);
+            credential.RecordFailedLogin(_options.Lockout);
             await _credentialRepo.UpdateAsync(credential, ct);
 
             var auditType = credential.IsLockedOut() ? AuditEventType.AccountLocked : AuditEventType.LoginFailed;
@@ -607,7 +616,7 @@ internal sealed partial class CredentialService : ICredentialService
 
         if (!verified)
         {
-            credential.RecordFailedLogin(_options.Lockout.MaxFailedAttempts, _options.Lockout.Duration);
+            credential.RecordFailedLogin(_options.Lockout);
             await _credentialRepo.UpdateAsync(credential, ct);
             await _auditRepo.AddAsync(
                 AuditEntry.Create(AuditEventType.MfaChallengeFailed, ip, userAgent,

@@ -91,7 +91,10 @@ Controls account lockout after failed login attempts.
 | Property | Type | Default | Notes |
 |---|---|---|---|
 | `MaxFailedAttempts` | `int` | `5` | Failed login attempts before the account is locked. |
-| `Duration` | `TimeSpan` | `15 minutes` | How long the account remains locked. |
+| `Duration` | `TimeSpan` | `15 minutes` | How long the account remains locked when `Mode` is `Fixed`. |
+| `Mode` | `LockoutMode` | `Fixed` | `Fixed`: every lockout lasts `Duration`. `Progressive`: each repeat lockout cycle (no successful login in between) doubles the previous duration — see `security.md`. |
+| `ProgressiveBaseDuration` | `TimeSpan` | `1 minute` | First lockout's duration in `Progressive` mode. |
+| `ProgressiveMaxDuration` | `TimeSpan` | `24 hours` | Upper bound on the escalating duration in `Progressive` mode. |
 
 ---
 

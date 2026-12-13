@@ -77,6 +77,17 @@ public interface ICredentialService
     /// <exception cref="BedrockValidationException">Thrown when the current password is incorrect, the account is locked, or the new password fails validation.</exception>
     Task ChangePasswordAsync(Guid userId, string currentPassword, string newPassword, string byIp, CancellationToken ct = default);
 
+    /// <summary>
+    /// Verifies that <paramref name="password"/> is the user's current password, without
+    /// changing anything. Used to gate destructive self-service actions (e.g. account deletion)
+    /// that have no password field of their own to validate against.
+    /// </summary>
+    /// <param name="userId">The ID of the user to verify against.</param>
+    /// <param name="password">The plaintext password to verify.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <exception cref="BedrockValidationException">Thrown when the password is incorrect or the user does not exist.</exception>
+    Task VerifyCurrentPasswordAsync(Guid userId, string password, CancellationToken ct = default);
+
     /// <summary>Initiates a password reset by sending a reset-link email if the address is registered.</summary>
     /// <remarks>Always completes without error regardless of whether the email is known, to prevent user enumeration.</remarks>
     /// <param name="email">The email address to send the reset link to.</param>

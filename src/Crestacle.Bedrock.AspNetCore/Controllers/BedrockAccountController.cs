@@ -26,11 +26,20 @@ public sealed class BedrockAccountController : ControllerBase
         _externalLogin = externalLogin;
     }
 
+    /// <summary>
+    /// Permanently deletes (anonymizes) the authenticated user's own account. Requires current-
+    /// password confirmation for every account, and additionally a fresh step-up challenge for
+    /// MFA-enabled accounts — previously reachable with nothing but a valid access token.
+    /// </summary>
     [HttpDelete("")]
     [Authorize(Policy = BedrockPolicyNames.Default)]
-    public async Task<ActionResult<BedrockResponse>> DeleteAccount(CancellationToken ct)
+    [RequiresStepUpIfMfaEnabled]
+    public async Task<ActionResult<BedrockResponse>> DeleteAccount(
+        [FromBody] DeleteAccountRequest request,
+        CancellationToken ct)
     {
         var userId = Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
+        await _credentials.VerifyCurrentPasswordAsync(userId, request.CurrentPassword, ct);
         await _credentials.AnonymizeAsync(userId, ct);
         return Ok(BedrockResponse.Ok());
     }

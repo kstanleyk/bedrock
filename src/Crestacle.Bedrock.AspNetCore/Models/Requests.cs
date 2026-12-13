@@ -48,6 +48,9 @@ public sealed record ChangePasswordRequest(
     [Required, StringLength(128)] string CurrentPassword,
     [Required, StringLength(128)] string NewPassword);
 
+public sealed record DeleteAccountRequest(
+    [Required, StringLength(128)] string CurrentPassword);
+
 public sealed record ConfirmTotpRequest(
     [Required, StringLength(16)] string Code);
 
