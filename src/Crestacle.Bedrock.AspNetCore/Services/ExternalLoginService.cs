@@ -95,8 +95,20 @@ internal sealed partial class ExternalLoginService : IExternalLoginService
                 "Please log in and link this provider from your account settings.");
         }
 
+        // Must match every other login path (password, refresh, passkey) in exception type:
+        // BedrockAccountLockedException maps to 423 Locked with a capped Retry-After header and
+        // BedrockErrorCodes.AccountLocked, not a generic 400. A caller built against that
+        // documented contract would otherwise mishandle a locked account authenticating via a
+        // linked external/social provider.
         if (credential.IsLockedOut())
-            throw new BedrockValidationException("Account is locked.");
+            throw new BedrockAccountLockedException(credential.LockoutEnd!.Value, credential.IsAdminLocked);
+
+        // Without this, a user who deleted/anonymized their account (GDPR/CCPA erasure) could
+        // still fully re-authenticate via a linked external/social identity and mint a brand-new
+        // session -- Anonymize() never unlinks ExternalIdentity rows, and IsLockedOut() alone
+        // doesn't catch it.
+        if (credential.IsSuspended)
+            throw BedrockAccountLockedException.ForSuspendedAccount();
 
         await _auditRepo.AddAsync(
             AuditEntry.Create(AuditEventType.ExternalLoginSucceeded,
@@ -153,6 +165,16 @@ internal sealed partial class ExternalLoginService : IExternalLoginService
 
         var credential = await _credentialRepo.GetByUserIdAsync(userId, ct)
             ?? throw new BedrockNotFoundException("User account not found.");
+
+        // Matching ResolveAndIssueAsync's own checks just above -- without this, a locked-out
+        // or administratively-suspended account could still link a BRAND-NEW external identity
+        // to itself, adding a fresh authentication method for an account that's supposed to be
+        // locked out of authenticating at all.
+        if (credential.IsLockedOut())
+            throw new BedrockAccountLockedException(credential.LockoutEnd!.Value, credential.IsAdminLocked);
+
+        if (credential.IsSuspended)
+            throw BedrockAccountLockedException.ForSuspendedAccount();
 
         var identity = ExternalIdentity.Create(
             userId, provider, claims.ProviderUserId, credential.TenantId);

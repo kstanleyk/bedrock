@@ -44,7 +44,7 @@ public sealed class HaveIBeenPwnedPasswordValidatorTests
         };
 
         var factory = Substitute.For<IHttpClientFactory>();
-        factory.CreateClient("hibp").Returns(httpClient);
+        factory.CreateClient(HaveIBeenPwnedExtensions.HttpClientName).Returns(httpClient);
 
         // Inner validator always passes so tests focus purely on HIBP behaviour.
         var inner = new AlwaysValidPasswordValidator();
@@ -98,6 +98,48 @@ public sealed class HaveIBeenPwnedPasswordValidatorTests
     }
 
     [Fact]
+    public async Task IsValid_CallerCancelsOwnToken_Propagates()
+    {
+        // Regression (round 1): the fail-open catch previously swallowed EVERY exception,
+        // including a genuine caller cancellation (e.g. a client disconnect sharing the same
+        // CancellationToken) -- but that means the CALLER itself gave up, not that HIBP is
+        // unreachable. Reinterpreting that as "password accepted" is wrong; it must propagate.
+        // Uses a REAL, actually-cancelled CancellationTokenSource (not just a thrown exception
+        // of the right type) so the caller's own `ct.IsCancellationRequested` -- the signal the
+        // round-4 fix below relies on to tell this apart from HttpClient's own internal
+        // Timeout-driven cancellation -- is genuinely true here.
+        using var cts = new CancellationTokenSource();
+        await cts.CancelAsync();
+        var validator = Build(new CancellationCheckingHandler());
+
+        var act = async () => await validator.IsValidAsync("AnyPassword1!", cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+    }
+
+    [Fact]
+    public async Task IsValid_HttpClientTimeoutElapses_FailsOpenRatherThanPropagating()
+    {
+        // Regression (round 4): HttpClient.Timeout elapsing throws via an INTERNAL
+        // CancellationTokenSource linked to the request -- also an OperationCanceledException,
+        // indistinguishable from a genuine caller cancellation by exception TYPE alone. The
+        // caller's own token here is never cancelled (CancellationToken.None), so this must
+        // fail open like any other network error instead of propagating. Confirmed live before
+        // this fix that the 3-second HttpClient.Timeout configured in
+        // WithHaveIBeenPwnedPasswordValidator elapsing against a slow HIBP threw this straight
+        // out of a registration/password-change call instead of accepting the password,
+        // breaking the documented "never blocks registration" fail-open contract.
+        var validator = BuildWithException(new TaskCanceledException("Simulated HttpClient.Timeout elapsing"));
+
+        var (valid, errors) = await validator.IsValidAsync("AnyPassword1!", CancellationToken.None);
+
+        valid.Should().BeTrue(
+            "an HttpClient.Timeout-driven cancellation, unrelated to the caller's own token, " +
+            "must fail open like any other network error, not propagate");
+        errors.Should().BeEmpty();
+    }
+
+    [Fact]
     public async Task IsPreviouslyUsed_DelegatesToInner()
     {
         var innerSub = Substitute.For<IPasswordValidator>();
@@ -109,7 +151,7 @@ public sealed class HaveIBeenPwnedPasswordValidatorTests
             BaseAddress = new Uri("https://api.pwnedpasswords.com"),
         };
         var factory = Substitute.For<IHttpClientFactory>();
-        factory.CreateClient("hibp").Returns(httpClient);
+        factory.CreateClient(HaveIBeenPwnedExtensions.HttpClientName).Returns(httpClient);
 
         var validator = new HaveIBeenPwnedPasswordValidator(factory, innerSub);
 
@@ -138,6 +180,22 @@ public sealed class HaveIBeenPwnedPasswordValidatorTests
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellationToken)
             => Task.FromException<HttpResponseMessage>(exception);
+    }
+
+    /// <summary>
+    /// Throws whatever <see cref="OperationCanceledException"/> the ambient cancellation token
+    /// (HttpClient links the caller's own token together with its internal Timeout-tracking
+    /// token before handing it to the handler) naturally produces -- unlike
+    /// <see cref="ThrowingHandler"/>, which throws a fixed exception regardless of any token.
+    /// </summary>
+    private sealed class CancellationCheckingHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("") });
+        }
     }
 
     // -------------------------------------------------------------------------

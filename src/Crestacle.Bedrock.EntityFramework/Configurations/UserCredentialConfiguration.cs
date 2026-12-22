@@ -15,6 +15,7 @@ internal sealed class UserCredentialConfiguration : IEntityTypeConfiguration<Use
         builder.Property(e => e.Id).HasColumnName("id");
         builder.Property(e => e.UserId).HasColumnName("user_id").IsRequired();
         builder.Property(e => e.Email).HasColumnName("email").HasMaxLength(256).IsRequired();
+        builder.Property(e => e.NormalizedEmail).HasColumnName("normalized_email").HasMaxLength(256).IsRequired();
         builder.Property(e => e.PasswordHash).HasColumnName("password_hash").HasMaxLength(512).IsRequired();
         builder.Property(e => e.EmailConfirmed).HasColumnName("email_confirmed").IsRequired();
         builder.Property(e => e.Status)
@@ -44,9 +45,24 @@ internal sealed class UserCredentialConfiguration : IEntityTypeConfiguration<Use
             .HasColumnName("row_version")
             .IsRowVersion();
 
-        builder.HasIndex(e => new { e.Email, e.TenantId })
+        // Uniqueness is on NormalizedEmail, not the raw Email column -- see NormalizedEmail's
+        // own doc comment for why. Split into two partial indexes rather than one plain
+        // (NormalizedEmail, TenantId) unique index for the same reason UserRoleConfiguration's
+        // active-assignment indexes are split: SQL Server/PostgreSQL unique indexes treat every
+        // NULL as distinct from every other NULL, so a single index would never catch a
+        // duplicate when TenantId is null (single-tenant deployments -- also the most common
+        // shape). The tenant-scoped index leads with TenantId rather than NormalizedEmail
+        // deliberately -- EF Core (confirmed against the Sqlite provider) silently drops the
+        // UNIQUE keyword from a filtered index whose column list is an exact prefix of a second
+        // unique index's column list, which NormalizedEmail alone otherwise would be.
+        builder.HasIndex(e => new { e.TenantId, e.NormalizedEmail })
             .IsUnique()
-            .HasDatabaseName("uq_user_credentials_email_tenant");
+            .HasFilter("[tenant_id] IS NOT NULL")
+            .HasDatabaseName("uq_user_credentials_normalized_email_tenant_scoped");
+        builder.HasIndex(e => e.NormalizedEmail)
+            .IsUnique()
+            .HasFilter("[tenant_id] IS NULL")
+            .HasDatabaseName("uq_user_credentials_normalized_email_global");
 
         builder.HasIndex(e => e.UserId)
             .HasDatabaseName("ix_user_credentials_user_id");

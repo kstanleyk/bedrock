@@ -32,6 +32,29 @@ internal static class RefreshCookieTestHelpers
         return null;
     }
 
+    /// <summary>Extracts the refresh cookie's <c>Path</c> attribute from a response's <c>Set-Cookie</c> header, or null if absent.</summary>
+    public static string? GetRefreshCookiePath(this HttpResponseMessage response)
+    {
+        if (!response.Headers.TryGetValues("Set-Cookie", out var setCookieHeaders))
+            return null;
+
+        foreach (var header in setCookieHeaders)
+        {
+            var segments = header.Split(';');
+            if (!segments[0].TrimStart().StartsWith($"{CookieName}=", StringComparison.Ordinal))
+                continue;
+
+            foreach (var segment in segments.Skip(1))
+            {
+                var trimmed = segment.Trim();
+                if (trimmed.StartsWith("Path=", StringComparison.OrdinalIgnoreCase))
+                    return trimmed["Path=".Length..];
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>True when the response's <c>Set-Cookie</c> header deletes the refresh cookie (empty value / past expiry).</summary>
     public static bool DeletesRefreshCookie(this HttpResponseMessage response)
     {

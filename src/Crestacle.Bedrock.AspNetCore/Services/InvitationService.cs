@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using Crestacle.Bedrock.Core.Defaults;
 using Crestacle.Bedrock.Core.DTOs;
 using Crestacle.Bedrock.Core.Entities;
 using Crestacle.Bedrock.Core.Enumerations;
@@ -22,6 +23,7 @@ internal sealed partial class InvitationService : IInvitationService
     private readonly IAuditRepository _auditRepo;
     private readonly IBedrockUnitOfWork _unitOfWork;
     private readonly IEmailSender _emailSender;
+    private readonly ITenantContext _tenantContext;
     private readonly BedrockOptions _options;
     private readonly ILogger<InvitationService> _logger;
 
@@ -34,7 +36,8 @@ internal sealed partial class InvitationService : IInvitationService
         IBedrockUnitOfWork unitOfWork,
         IEmailSender emailSender,
         IOptions<BedrockOptions> options,
-        ILogger<InvitationService> logger)
+        ILogger<InvitationService> logger,
+        ITenantContext? tenantContext = null)
     {
         _invitationRepo = invitationRepo;
         _credentialService = credentialService;
@@ -43,6 +46,9 @@ internal sealed partial class InvitationService : IInvitationService
         _auditRepo = auditRepo;
         _unitOfWork = unitOfWork;
         _emailSender = emailSender;
+        // ITenantContext is opt-in (only WithTenantContext<T>() registers it) -- same
+        // NullTenantContext fallback BedrockContext/BedrockAdminService use.
+        _tenantContext = tenantContext ?? new NullTenantContext();
         _options = options.Value;
         _logger = logger;
     }
@@ -60,12 +66,18 @@ internal sealed partial class InvitationService : IInvitationService
         var tokenHash = ComputeTokenHash(rawToken);
         var expiresAt = DateTime.UtcNow.Add(_options.TokenExpiry.Invitation);
 
-        var invitation = Invitation.Create(tokenHash, targetEmail, invitedByUserId, roleHint, expiresAt);
+        // Stamp from the ambient tenant context -- without this, every accepted invitation's
+        // new UserCredential ends up TenantId == null (CredentialService.RegisterAsync has
+        // nothing else to source a tenant from at accept time, since the acceptor isn't
+        // authenticated yet), invisible to tenant-scoped admin isolation and defeating
+        // multi-tenancy for this entire account-creation path.
+        var invitation = Invitation.Create(
+            tokenHash, targetEmail, invitedByUserId, roleHint, expiresAt, _tenantContext.GetTenantId());
         await _invitationRepo.AddAsync(invitation, ct);
 
         await _auditRepo.AddAsync(
             AuditEntry.Create(AuditEventType.InvitationCreated, ipAddress, "admin",
-                invitedByUserId, metadata: targetEmail), ct);
+                invitedByUserId, metadata: targetEmail, tenantId: invitation.TenantId), ct);
 
         await _unitOfWork.SaveChangesAsync(ct);
 
@@ -92,9 +104,14 @@ internal sealed partial class InvitationService : IInvitationService
         // RegisterAsync validates password, hashes it, creates the credential in
         // PendingVerification state, and saves. sendVerificationEmail: false -- invitation
         // acceptance force-confirms the email itself two lines below, so a verification
-        // token/email here would be genuinely dangling, never consumed.
+        // token/email here would be genuinely dangling, never consumed. tenantId is the
+        // INVITATION's own stamped tenant, not whatever ITenantContext might resolve right now
+        // -- the acceptor has no session/claims yet to resolve an ambient tenant from, so the
+        // only correct source of truth is the tenant the inviting admin created this invitation
+        // under in the first place.
         await _credentialService.RegisterAsync(
-            newUserId, invitation.TargetEmail, password, sendVerificationEmail: false, ct: ct);
+            newUserId, invitation.TargetEmail, password,
+            tenantId: invitation.TenantId, sendVerificationEmail: false, ct: ct);
 
         // Auto-confirm: load the freshly persisted credential and mark it Active.
         var credential = await _credentialRepo.GetByEmailAsync(invitation.TargetEmail, ct);
@@ -106,9 +123,23 @@ internal sealed partial class InvitationService : IInvitationService
 
         await _auditRepo.AddAsync(
             AuditEntry.Create(AuditEventType.InvitationAccepted, ipAddress, userAgent,
-                newUserId, metadata: invitation.TargetEmail), ct);
+                newUserId, metadata: invitation.TargetEmail, tenantId: invitation.TenantId), ct);
 
-        await _unitOfWork.SaveChangesAsync(ct);
+        try
+        {
+            await _unitOfWork.SaveChangesAsync(ct);
+        }
+        catch (BedrockConcurrencyException)
+        {
+            // Two parallel requests presenting the same invitation token can both load the
+            // invitation (separate per-request DbContexts) before either save commits, both pass
+            // the IsValid check above, and both call Accept() -- letting a single invitation
+            // create two independent accounts. RowVersion makes the loser's save fail here
+            // instead of silently succeeding twice -- surfaced identically to an
+            // already-used/expired invitation, since that is exactly what this is from the
+            // caller's perspective.
+            throw new BedrockValidationException("Invitation is invalid or has expired.");
+        }
 
         LogInvitationAccepted(_logger, invitation.TargetEmail, newUserId);
 

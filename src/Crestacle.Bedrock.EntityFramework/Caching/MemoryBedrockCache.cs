@@ -26,8 +26,13 @@ namespace Crestacle.Bedrock.EntityFramework.Caching;
 public sealed class MemoryBedrockCache : IBedrockCache
 {
     private readonly IMemoryCache _cache;
-    // Process-local NX gate — see class remarks for multi-pod limitations.
-    private readonly object _lockGate = new();
+    // Process-local NX gate — see class remarks for multi-pod limitations. STATIC (not per-
+    // instance): the underlying IMemoryCache is normally itself a singleton, so any two
+    // MemoryBedrockCache instances wrapping it already share the same NX-store; a per-instance
+    // lock object would only protect a single instance's own TryGetValue+Set from racing with
+    // itself, not from a second instance racing against the SAME underlying store. Making the
+    // gate static closes that gap regardless of how many instances end up constructed.
+    private static readonly object LockGate = new();
 
     public MemoryBedrockCache(IMemoryCache cache) => _cache = cache;
 
@@ -61,7 +66,7 @@ public sealed class MemoryBedrockCache : IBedrockCache
     {
         try
         {
-            lock (_lockGate)
+            lock (LockGate)
             {
                 if (_cache.TryGetValue(key, out _))
                     return Task.FromResult(false);

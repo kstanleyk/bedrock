@@ -45,30 +45,65 @@ public sealed class TotpService : IMfaService
         Guid? userId = null,
         CancellationToken ct = default)
     {
-        string? cacheKey = userId.HasValue
-            ? TotpUsedKeyPrefix + userId.Value + ":" + code
-            : null;
+        // Without userId there's no anti-replay cache key to guard at all -- just verify.
+        if (!userId.HasValue)
+            return VerifyTotpCode(encryptedSecret, code);
 
-        if (cacheKey is not null && await _cache.ExistsAsync(cacheKey, ct))
+        var cacheKey = TotpUsedKeyPrefix + userId.Value + ":" + code;
+
+        // The check-then-set below (ExistsAsync then SetAsync, no atomicity between them) is not
+        // atomic on its own: N concurrent VerifyTotp calls for the SAME userId+code (an attacker
+        // who intercepted one valid code replaying it concurrently -- exactly the scenario this
+        // cache exists to stop) can all read "not used yet" before any of them writes the used
+        // marker, letting every one of them succeed. Confirmed live: 20 of 20 concurrent calls
+        // with the same valid code succeeded. TryAcquireLockAsync/ReleaseLockAsync (the same
+        // primitive OtpSendLimiter/StepUpAttemptLimiter already use) makes the whole
+        // check-verify-set sequence atomic across concurrent callers instead.
+        var lockKey = $"Bedrock:totp-verify-lock:{userId.Value}:{code}";
+        var lockAcquired = false;
+        for (var attempt = 0; attempt < 20 && !lockAcquired; attempt++)
+        {
+            lockAcquired = await _cache.TryAcquireLockAsync(lockKey, TimeSpan.FromSeconds(5), ct);
+            if (!lockAcquired)
+                await Task.Delay(25, ct);
+        }
+
+        // Fail closed, not open: a replayed code is exactly what this guard exists to catch, so
+        // an unobtainable lock must be treated as "invalid", not as "let it through unchecked".
+        if (!lockAcquired)
             return false;
 
-        bool valid;
+        try
+        {
+            if (await _cache.ExistsAsync(cacheKey, ct))
+                return false;
+
+            var valid = VerifyTotpCode(encryptedSecret, code);
+
+            if (valid)
+                await _cache.SetAsync(cacheKey, "1", ReplayWindow, ct);
+
+            return valid;
+        }
+        finally
+        {
+            await _cache.ReleaseLockAsync(lockKey, ct);
+        }
+    }
+
+    private bool VerifyTotpCode(string encryptedSecret, string code)
+    {
         try
         {
             var plain = _protector.Unprotect(encryptedSecret);
             var secretBytes = Base32Encoding.ToBytes(plain);
             var totp = new Totp(secretBytes);
-            valid = totp.VerifyTotp(code, out _, new VerificationWindow(1, 1));
+            return totp.VerifyTotp(code, out _, new VerificationWindow(1, 1));
         }
         catch
         {
             return false;
         }
-
-        if (valid && cacheKey is not null)
-            await _cache.SetAsync(cacheKey, "1", ReplayWindow, ct);
-
-        return valid;
     }
 
     public IReadOnlyList<string> GenerateRecoveryCodes(int count = 10)

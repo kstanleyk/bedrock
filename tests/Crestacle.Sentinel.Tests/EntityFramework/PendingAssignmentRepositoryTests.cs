@@ -41,7 +41,7 @@ public sealed class PendingAssignmentRepositoryTests
     private static IPermissionCache NullCache()
     {
         var cache = Substitute.For<IPermissionCache>();
-        cache.GetAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+        cache.GetAsync(Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
              .Returns((HashSet<string>?)null);
         return cache;
     }
@@ -70,8 +70,17 @@ public sealed class PendingAssignmentRepositoryTests
         await using var ctx = BuildContext();
         var roleExp = DateTime.UtcNow.AddDays(30);
 
+        // CreateAsync now verifies both roleId's and userId's tenant ownership (mirrors
+        // AddRoleAsync's own checks), so both must actually exist -- arbitrary unseeded Guids
+        // are correctly rejected.
+        var user = User.Create("identity-role-expires-on", "user@test.com");
+        var role = Role.Create("ExpiringRole", "Expiring Role", RoleType.Default);
+        ctx.Users.Add(user);
+        ctx.Roles.Add(role);
+        await ctx.SaveChangesAsync();
+
         var pending = await Repo(ctx, "requestor-1")
-            .CreateAsync(Guid.NewGuid(), Guid.NewGuid(), roleExp);
+            .CreateAsync(user.Id, role.Id, roleExp);
 
         pending.RoleExpiresOn.Should().BeCloseTo(roleExp, TimeSpan.FromSeconds(1),
             "RoleExpiresOn must be persisted to the PendingAssignment row");

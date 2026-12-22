@@ -20,6 +20,16 @@ public sealed class UserCredential
     /// <summary>Email address; max 256 chars; unique per tenant.</summary>
     public string Email { get; private set; } = string.Empty;
 
+    /// <summary>
+    /// <see cref="Email"/> upper-invariant, kept in sync with it everywhere it's set
+    /// (<see cref="Create"/>, <see cref="ChangeEmail"/>, <see cref="Anonymize"/>). The real
+    /// per-tenant uniqueness constraint (<c>uq_user_credentials_normalized_email_tenant</c>) is
+    /// on this column, not the raw <see cref="Email"/> column -- every real mail provider treats
+    /// the local part case-insensitively, but a plain unique index on <see cref="Email"/> would
+    /// not catch "Case@Example.com" and "case@example.com" as the same mailbox.
+    /// </summary>
+    public string NormalizedEmail { get; private set; } = string.Empty;
+
     /// <summary>Argon2id password hash; max 512 chars.</summary>
     public string PasswordHash { get; private set; } = string.Empty;
 
@@ -108,6 +118,7 @@ public sealed class UserCredential
             Id = Guid.NewGuid(),
             UserId = userId,
             Email = email,
+            NormalizedEmail = email.ToUpperInvariant(),
             PasswordHash = passwordHash,
             Status = AccountStatus.PendingVerification,
             TenantId = tenantId,
@@ -175,12 +186,20 @@ public sealed class UserCredential
         UpdatedAt = DateTime.UtcNow;
     }
 
-    /// <summary>Replaces the password hash and records the change timestamp.</summary>
+    /// <summary>
+    /// Replaces the password hash and records the change timestamp. Also clears any admin-forced
+    /// expiry (<see cref="ExpirePassword"/>) -- without this, setting a brand-new password could
+    /// never actually clear <see cref="IsPasswordExpired"/> (nothing else writes
+    /// <see cref="PasswordExpiresAt"/> back to null), permanently locking the account out of
+    /// every password-based login with no recovery path through self-service reset,
+    /// forgot-password, or even a second admin password reset.
+    /// </summary>
     public void SetPassword(string newHash)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(newHash);
         PasswordHash = newHash;
         PasswordChangedAt = DateTime.UtcNow;
+        PasswordExpiresAt = null;
         UpdatedAt = DateTime.UtcNow;
     }
 
@@ -252,6 +271,7 @@ public sealed class UserCredential
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(newEmail);
         Email = newEmail;
+        NormalizedEmail = newEmail.ToUpperInvariant();
         UpdatedAt = DateTime.UtcNow;
     }
 
@@ -295,6 +315,7 @@ public sealed class UserCredential
     public void Anonymize()
     {
         Email = $"deleted-{UserId}@bedrock.invalid";
+        NormalizedEmail = Email.ToUpperInvariant();
         PasswordHash = string.Empty;
         TotpSecretEncrypted = null;
         TotpConfirmed = false;
@@ -313,4 +334,18 @@ public sealed class UserCredential
 
     /// <summary>Returns true if the password expiry date is in the past.</summary>
     public bool IsPasswordExpired() => PasswordExpiresAt.HasValue && PasswordExpiresAt.Value < DateTime.UtcNow;
+
+    /// <summary>
+    /// True when this credential has been administratively suspended or anonymized
+    /// (<see cref="Anonymize"/>) and must not be usable to authenticate by ANY method.
+    /// <see cref="IsLockedOut"/> is a separate, time-bound concept (tracked via
+    /// <see cref="LockoutEnd"/>) with its own richer exception (carrying the real/sentinel
+    /// expiry and <see cref="IsAdminLocked"/>) -- every login-capable path must check BOTH,
+    /// not just <see cref="IsLockedOut"/>. This check exists because five separate omissions of
+    /// it (one per auth modality: password/MFA/magic-link, refresh, API key, passkey, external
+    /// login) were each independently found and fixed one at a time before this single named
+    /// property replaced the pattern of inlining <c>Status == AccountStatus.Suspended</c> (or
+    /// forgetting to) at each call site.
+    /// </summary>
+    public bool IsSuspended => Status == AccountStatus.Suspended;
 }

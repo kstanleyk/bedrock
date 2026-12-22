@@ -17,6 +17,14 @@ internal sealed partial class RefreshTokenService : IRefreshTokenService
 {
     private const string RevokedCacheKeyPrefix = "Bedrock:revoked:";
 
+    /// <summary>
+    /// Prefix for the idle-timeout cache marker, keyed by session ID. Written only by
+    /// <see cref="IssueAsync"/> (login) and the heartbeat endpoint; read-only everywhere else
+    /// (see <see cref="RefreshAsync"/> and the JWT bearer <c>OnTokenValidated</c> event) so that
+    /// ordinary refreshes and background API traffic never extend a session's idle window.
+    /// </summary>
+    internal const string IdleCacheKeyPrefix = "Bedrock:idle:";
+
     private readonly IRefreshTokenRepository _refreshTokenRepo;
     private readonly ISessionRepository _sessionRepo;
     private readonly ICredentialRepository _credentialRepo;
@@ -83,6 +91,17 @@ internal sealed partial class RefreshTokenService : IRefreshTokenService
         string? tenantId = null,
         CancellationToken ct = default)
     {
+        // Default to the issuing user's own tenant when the caller doesn't explicitly supply
+        // one -- none of BedrockAuthController's three call sites (login, magic-link,
+        // passkey/external-login-adjacent flows) ever pass tenantId explicitly, so without this
+        // every RefreshToken/Session ever created at login was permanently tenant-less
+        // regardless of the deployment being genuinely multi-tenant, the exact same defect class
+        // already fixed for UserCredential/Invitation/ApiKey/PasskeyCredential/KnownDevice, but
+        // at the single most common authentication path of all. Sourced from the user's own
+        // credential (not the ambient ITenantContext) since at login time there is no JWT yet
+        // for an ambient resolver to read a tenant claim from.
+        tenantId ??= (await _credentialRepo.GetByUserIdAsync(userId, ct))?.TenantId;
+
         var lockKey = $"Bedrock:session-create-lock:{userId}";
         var lockAcquired = false;
         try
@@ -125,8 +144,16 @@ internal sealed partial class RefreshTokenService : IRefreshTokenService
             var resolvedRoles = await _enricher.GetRolesAsync(userId, ct);
             var rawRefresh = _tokenService.GenerateRefreshToken();
             var refreshHash = _tokenService.HashToken(rawRefresh);
+
+            // Pre-generate the session ID so it can be embedded in the access token as `sid`
+            // (idle-timeout enforcement reads this claim) and still match the Session row
+            // created below from the SAME id. Defensive copy: IBedrockClaimsEnricher's contract
+            // only guarantees a non-null IDictionary, not that every implementation's returned
+            // instance tolerates further mutation.
+            var sessionId = Guid.NewGuid();
+            var claimsWithSid = new Dictionary<string, string>(extraClaims) { ["sid"] = sessionId.ToString() };
             var tokenDescriptor = await _tokenIssuer.IssueAccessTokenAsync(
-                userId, email, resolvedRoles, tenantId, extraClaims, ct);
+                userId, email, resolvedRoles, tenantId, claimsWithSid, ct);
 
             var refreshToken = RefreshToken.Create(
                 userId, refreshHash,
@@ -137,11 +164,22 @@ internal sealed partial class RefreshTokenService : IRefreshTokenService
                 userId, refreshHash, fingerprintHash, ip, userAgent,
                 DateTime.UtcNow.Add(ResolveRefreshTokenExpiry()), tenantId,
                 accessTokenJti: tokenDescriptor.Jti,
-                accessTokenExpiresAt: tokenDescriptor.ExpiresAt);
+                accessTokenExpiresAt: tokenDescriptor.ExpiresAt,
+                id: sessionId);
             await _sessionRepo.AddAsync(session, ct);
 
             await _unitOfWork.SaveChangesAsync(ct);
             LogSessionCreated(_logger, userId, tenantId);
+
+            // Seed the idle marker on login — unambiguous real presence (password/MFA just
+            // completed) — so the very first request after login never fails the idle check
+            // before any heartbeat has had a chance to fire. No-op when idle-timeout isn't
+            // configured for this consumer.
+            if (_options.Session.IdleTimeout.HasValue)
+            {
+                await _cache.SetAsync(
+                    IdleCacheKeyPrefix + sessionId, "1", _options.Session.IdleTimeout.Value, ct);
+            }
 
             return new TokenPair(tokenDescriptor.AccessToken, rawRefresh, tokenDescriptor.ExpiresAt);
         }
@@ -196,15 +234,47 @@ internal sealed partial class RefreshTokenService : IRefreshTokenService
                 BedrockErrorCodes.SessionExpired);
         }
 
+        // Idle-timeout: read-only check against the cache marker only the heartbeat endpoint
+        // (and login) ever write. Deliberately does NOT call _cache.SetAsync here — a refresh,
+        // even a legitimate one, must never itself extend the idle window, or a session kept
+        // alive purely by background polling (which triggers reactive refreshes on 401, see
+        // the omni-app api client interceptor) would never go idle.
+        if (_options.Session.IdleTimeout.HasValue &&
+            !await _cache.ExistsAsync(IdleCacheKeyPrefix + session.Id, ct))
+        {
+            throw new BedrockValidationException(
+                "Session has been idle too long. Please log in again.",
+                BedrockErrorCodes.SessionIdleTimeout);
+        }
+
         var credential = await _credentialRepo.GetByUserIdAsync(existing.UserId, ct)
             ?? throw new BedrockValidationException("User not found.", BedrockErrorCodes.AccountNotFound);
+
+        // Without this check, an account locked (self-lockout or admin lock) after a session was
+        // issued could keep refreshing indefinitely -- the whole point of a lock is to cut the
+        // account off immediately, not just block new logins.
+        if (credential.IsLockedOut())
+            throw new BedrockAccountLockedException(credential.LockoutEnd!.Value, credential.IsAdminLocked);
+
+        // Today AnonymizeAsync also revokes every refresh token (RevokeAllAsync), so this token
+        // would already be rejected above as invalid/expired -- this check is deliberate defense
+        // in depth, not coincidental coverage, so a future Suspend-only path that doesn't also
+        // revoke tokens doesn't silently let a suspended account keep refreshing.
+        if (credential.IsSuspended)
+            throw BedrockAccountLockedException.ForSuspendedAccount();
 
         var extraClaims = await _enricher.EnrichAsync(existing.UserId, ct);
         var roles = await _enricher.GetRolesAsync(existing.UserId, ct);
         var newRaw = _tokenService.GenerateRefreshToken();
         var newHash = _tokenService.HashToken(newRaw);
+
+        // Carry the stable session id forward across rotation as `sid` — unlike `jti`, which
+        // changes on every refresh, `sid` must survive the session's whole life for idle-timeout
+        // enforcement (RefreshAsync's own check above, and the JWT bearer OnTokenValidated event)
+        // to track the same cache marker throughout. See the defensive-copy note in IssueAsync.
+        var claimsWithSid = new Dictionary<string, string>(extraClaims) { ["sid"] = session.Id.ToString() };
         var tokenDescriptor = await _tokenIssuer.IssueAccessTokenAsync(
-            existing.UserId, credential.Email, roles, existing.TenantId, extraClaims, ct);
+            existing.UserId, credential.Email, roles, existing.TenantId, claimsWithSid, ct);
 
         existing.Revoke(ip, newHash);
         await _refreshTokenRepo.UpdateAsync(existing, ct);
@@ -277,10 +347,16 @@ internal sealed partial class RefreshTokenService : IRefreshTokenService
     {
         var activeSessions = await _sessionRepo.GetActiveByUserAsync(userId, ct);
 
+        // The user's own tenant, not left to default to null -- without this, every "all
+        // sessions revoked" audit event (password change, admin lock, account deletion, etc.)
+        // leaked into every OTHER tenant's own audit log view, since BedrockContext's query
+        // filter treats a null-tenant AuditEntry as visible to every tenant, not hidden from any.
+        var credential = await _credentialRepo.GetByUserIdAsync(userId, ct);
+
         await _refreshTokenRepo.RevokeAllForUserAsync(userId, ip, ct);
         await _sessionRepo.RevokeAllForUserAsync(userId, ip, ct);
         await _auditRepo.AddAsync(
-            AuditEntry.Create(AuditEventType.SessionRevoked, ip, "unknown", userId), ct);
+            AuditEntry.Create(AuditEventType.SessionRevoked, ip, "unknown", userId, tenantId: credential?.TenantId), ct);
         await _unitOfWork.SaveChangesAsync(ct);
         LogAllTokensRevoked(_logger, userId);
 

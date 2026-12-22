@@ -55,11 +55,20 @@ All keys written by Bedrock use the `Bedrock:` prefix to avoid collisions with o
 |---|---|
 | `Bedrock:revoked:{jti}` | JTI blacklist (revoked tokens) |
 | `Bedrock:ip-fail:{ipBlock}` | Failed login counts per `/16` IP block |
-| `Bedrock:otp-limit:{userId}:{purpose}` | OTP send counts per user per purpose |
-| `Bedrock:totp-replay:{userId}:{code}` | TOTP replay prevention |
-| `Bedrock:session-create-lock:{userId}` | Distributed lock during session creation |
-| `Bedrock:claims:{userId}` | Cached claims enricher results (if enabled) |
-| `Bedrock:roles:{userId}` | Cached role results (if Sentinel is used) |
+| `Bedrock:ip-fail-lock:{ipBlock}` | Distributed lock serializing the ip-fail counter's read-increment-write |
+| `Bedrock:ipblock:{userId}` | Last-seen IP block per user, for rapid-IP-change anomaly detection |
+| `Bedrock:otp-send-count:{userId}:{purpose}` | OTP send counts per user per purpose |
+| `Bedrock:otp-send-lock:{userId}:{purpose}` | Distributed lock serializing the OTP send counter's read-increment-write |
+| `Bedrock:stepup-attempt-count:{challengeId}` | Step-up (OTP/TOTP) verification attempt counts per challenge |
+| `Bedrock:stepup-attempt-lock:{challengeId}` | Distributed lock serializing the step-up attempt counter |
+| `Bedrock:totp-used:{userId}:{code}` | TOTP replay prevention (already-used codes) |
+| `Bedrock:totp-verify-lock:{userId}:{code}` | Distributed lock serializing the TOTP anti-replay check-then-set |
+| `Bedrock:session-create-lock:{userId}` | Distributed lock during session/refresh-token issuance |
+| `Bedrock:passkey-reg:{userId}` | Pending WebAuthn registration options (FIDO2 challenge) |
+| `Bedrock:passkey-auth:{challengeKey}` | Pending WebAuthn authentication options (FIDO2 challenge) |
+| `Bedrock:claims:{tenantId}:{userId}` | Cached claims enricher results (if enabled) |
+| `Bedrock:roles:{tenantId}:{userId}` | Cached role results (if enabled; populated via Sentinel) |
+| `Bedrock:health-probe` | Cache health-check probe key |
 
 ---
 

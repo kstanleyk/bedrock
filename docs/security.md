@@ -72,9 +72,39 @@ opts.Passkey.ServerDomain = "yourapp.com";
 opts.Passkey.Origins = ["https://yourapp.com", "https://www.yourapp.com"];
 ```
 
+### Passkey login and the anomaly/rate-limiting controls
+
+Passkey login is a deliberate exception to the controls described above: a successful WebAuthn
+assertion issues tokens directly, without running the anomaly detector, the mandatory-MFA
+grace-period policy, or the IP failed-attempt rate limiter that gate password-based login. This
+is intentional — a phishing-resistant, origin-bound WebAuthn assertion already satisfies both
+authentication factors, so re-running first-factor-only controls against it adds friction
+without a matching security benefit. Lockout is still enforced on this path (an admin lock or an
+existing timed lockout blocks passkey login exactly as it blocks password login). If your
+deployment needs anomaly detection on every login path regardless of method, compensate at the
+application/infrastructure layer (e.g. a WAF or IP rule) rather than expecting it here.
+
 ### Distributed cache
 
-The default in-memory cache (`MemoryBedrockCache`) does not share state across multiple pods. In a multi-pod deployment, use Redis to ensure JTI blacklisting, IP rate limiting, OTP limits, and session locks work correctly across all instances. See [Redis integration](integrations/redis.md).
+`IBedrockCache` is what makes an already-issued bearer access token stop working immediately after a revocation event (logout, an admin lock, `RevokeAllSessionsAsync`, refresh-token-reuse detection) — the JWT bearer handler's `OnTokenValidated` hook rejects a token only if it finds its `jti` blacklisted in this cache; there is no independent database check on that path.
+
+**This has two deployment-shape implications, both easy to miss:**
+
+- **Which default is actually registered depends on which packages you reference.** `Crestacle.Bedrock.AspNetCore` on its own registers `NullBedrockCache` — a complete no-op whose `ExistsAsync` always returns `false` — as its fallback (`TryAddSingleton`, so anything registered first wins). `Crestacle.Bedrock.EntityFramework` registers the real in-memory `MemoryBedrockCache` instead. Almost every consumer references both packages (per [Getting Started](getting-started.md)) and so gets `MemoryBedrockCache` by registration order, but if your composition root references only `Crestacle.Bedrock.AspNetCore` (e.g. a custom persistence layer that doesn't use `Crestacle.Bedrock.EntityFramework`) and never registers its own `IBedrockCache`, **every access-token revocation check silently fails open** — a locked account's still-valid access token keeps authenticating on every protected endpoint until it naturally expires. The refresh-token and API-key auth paths are unaffected (they independently check `credential.IsLockedOut()` against the database on every call), so lockout still blocks new sessions and refreshes either way — only the live bearer access token is at risk, for at most its configured `AccessTokenExpiry`.
+- **A single-pod in-memory cache (`MemoryBedrockCache`) does not share state across multiple pods.** In a multi-pod deployment, use Redis to ensure JTI blacklisting, IP rate limiting, OTP limits, and session locks work correctly across all instances. See [Redis integration](integrations/redis.md).
+
+Either way: **always register a real, shared `IBedrockCache`** (`MemoryBedrockCache` for single-pod, Redis for multi-pod) in any deployment where "lock/revoke means immediate cutoff" is a requirement you depend on.
+
+**`NullBedrockCache` silently fails open for every control that depends on `IBedrockCache`, not just jti blacklisting.** Its `TryAcquireLockAsync` always returns `true` (unconditional exclusive access to everyone) and `GetAsync`/`ExistsAsync` always return null/false, rather than failing closed. This is a *Crestacle.Bedrock.AspNetCore*-only-without-*EntityFramework* concern (see above) — registering `MemoryBedrockCache` or Redis fixes every item below at once. The full list of controls that silently stop working, none of them independently database-backed:
+
+- **`MaxConcurrentSessions`** — `RefreshTokenService.IssueAsync` relies on `TryAcquireLockAsync` to serialize the per-user count-check/evict/create sequence. Under `NullBedrockCache`, concurrent logins for the same user race freely and the configured session cap can be silently exceeded, even within a single process — a strictly worse gap than the cross-pod one above, which at least holds within one pod when a real cache is registered.
+- **IP rate limiting** (`IpRateLimitOptions`, documented above as "enabled by default") — `CredentialService.IncrementIpFailCountAsync` persists the per-IP failed-attempt counter entirely in the cache; under `NullBedrockCache` it never persists, so the limiter never trips.
+- **OTP send limiting** (`OtpSendLimiter.GuardAsync`) — per-user/per-purpose OTP/SMS send-rate limiting is completely defeated; nothing stops a caller from spamming OTP sends.
+- **Step-up attempt throttling** (`StepUpAttemptLimiter.RecordFailureAndCheckAsync`) — the single most security-relevant item on this list: the guess-throttle on a step-up challenge never trips, so an attacker holding a stolen access token can brute-force a step-up code unthrottled for the full challenge window instead of being shut down after `LockoutOptions.MaxStepUpVerifyAttempts`.
+- **Anomaly detection's rapid-IP-change check** (`AnomalyDetector.IsAnomalousAsync`) — this specific check is cache-backed and never fires under `NullBedrockCache`; the device-based anomaly check is DB-backed and still works, so this is a partial, not total, degradation of anomaly detection.
+- **Passkey ceremony state** (`PasskeyService`'s WebAuthn registration/authentication options) — stored in the cache with a short TTL; under `NullBedrockCache` every `CompleteRegistrationAsync`/`CompleteAuthenticationAsync` call unconditionally fails with "session has expired." This one fails *closed* (passkeys are simply non-functional, not a security gap) but is worth knowing about as a functional trap distinct from the fail-open items above.
+
+Register a real `IBedrockCache` wherever any of the above is a requirement you depend on — which, in practice, means every production deployment.
 
 ### Email sender
 

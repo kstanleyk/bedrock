@@ -24,6 +24,10 @@ internal sealed class PasskeyCredentialConfiguration : IEntityTypeConfiguration<
         builder.Property(e => e.LastUsedAt).HasColumnName("last_used_at");
         builder.Property(e => e.TenantId).HasColumnName("tenant_id").HasMaxLength(64);
 
+        builder.Property(e => e.RowVersion)
+            .HasColumnName("row_version")
+            .IsRowVersion();
+
         builder.HasIndex(e => e.CredentialId)
             .IsUnique()
             .HasDatabaseName("uq_passkey_credentials_credential_id");

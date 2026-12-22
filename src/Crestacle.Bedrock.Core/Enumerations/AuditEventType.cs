@@ -44,5 +44,6 @@ public enum AuditEventType
     InvitationCreated,
     InvitationAccepted,
     ApiKeyCreated,
-    ApiKeyRevoked
+    ApiKeyRevoked,
+    LoginBlockedPasswordExpired
 }

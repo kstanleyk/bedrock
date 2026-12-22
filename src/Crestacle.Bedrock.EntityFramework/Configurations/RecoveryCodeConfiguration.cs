@@ -19,6 +19,10 @@ internal sealed class RecoveryCodeConfiguration : IEntityTypeConfiguration<Recov
         builder.Property(e => e.TenantId).HasColumnName("tenant_id").HasMaxLength(64);
         builder.Property(e => e.CreatedAt).HasColumnName("created_at").IsRequired();
 
+        builder.Property(e => e.RowVersion)
+            .HasColumnName("row_version")
+            .IsRowVersion();
+
         builder.HasIndex(e => new { e.UserId, e.UsedAt })
             .HasDatabaseName("ix_recovery_codes_user_available");
     }

@@ -16,6 +16,9 @@ public sealed class PasskeyCredential
     public DateTime? LastUsedAt { get; private set; }
     public string? TenantId { get; private set; }
 
+    /// <summary>Optimistic concurrency token — set by the database (nullable for PostgreSQL).</summary>
+    public byte[]? RowVersion { get; private set; }
+
     public static PasskeyCredential Create(
         Guid userId,
         byte[] credentialId,

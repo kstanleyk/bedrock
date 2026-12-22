@@ -277,6 +277,39 @@ public sealed class ExternalLoginTests : IDisposable
         loginResponse.GetRefreshCookieValue().Should().NotBeNullOrEmpty();
     }
 
+    [Fact]
+    public async Task ExternalLogin_AfterAccountIsAnonymized_Returns423NotTokens()
+    {
+        // Regression: AnonymizeAsync (GDPR/CCPA "delete my account") never unlinks
+        // ExternalIdentity rows, and this path previously checked only IsLockedOut() -- which
+        // Anonymize() never sets -- so a user who erased their account could still fully
+        // re-authenticate via a linked external/social identity and mint a brand-new session.
+        const string email = "ext-login-anonymized@example.com";
+        await RegisterAndActivateAsync(email);
+        var accessToken = await LoginAndGetTokenAsync(email);
+        _client.DefaultRequestHeaders.Authorization =
+            new AuthenticationHeaderValue("Bearer", accessToken);
+
+        await _client.PostAsJsonAsync(
+            "/api/bedrock/account/link-external",
+            new LinkExternalIdentityRequest(FakeProvider, "token-abc"));
+
+        var deleteRequest = new HttpRequestMessage(HttpMethod.Delete, "/api/bedrock/account")
+        {
+            Content = JsonContent.Create(new DeleteAccountRequest(ValidPassword)),
+        };
+        var deleteResponse = await _client.SendAsync(deleteRequest);
+        deleteResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        _client.DefaultRequestHeaders.Authorization = null;
+
+        var response = await _client.PostAsJsonAsync(
+            "/api/bedrock/auth/external-login",
+            new ExternalLoginRequest(FakeProvider, "token-abc"));
+
+        response.StatusCode.Should().Be(HttpStatusCode.Locked,
+            "an anonymized account's linked external identity must not be usable to mint a new session");
+    }
+
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------

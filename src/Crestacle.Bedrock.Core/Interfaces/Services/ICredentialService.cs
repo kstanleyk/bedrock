@@ -18,7 +18,13 @@ public interface ICredentialService
     /// <param name="userId">The application-assigned user identifier.</param>
     /// <param name="email">The user's email address; must be unique across the tenant.</param>
     /// <param name="password">The plaintext password; validated against configured complexity rules before hashing.</param>
-    /// <param name="tenantId">Optional tenant identifier for multi-tenant deployments.</param>
+    /// <param name="tenantId">
+    /// Explicit tenant identifier. When <see langword="null"/> (the default), falls back to the
+    /// ambient <c>ITenantContext</c>'s current tenant, if one is registered -- pass this
+    /// explicitly only when the correct tenant is NOT the ambient one (e.g. invitation
+    /// acceptance, where the new user's tenant is the invitation's own stamped tenant, not
+    /// whatever the unauthenticated acceptor's request happens to resolve to).
+    /// </param>
     /// <param name="sendVerificationEmail">
     /// When <see langword="false"/>, skips creating an <c>EmailVerificationToken</c> and sending
     /// the verification email entirely — for callers (e.g. invitation acceptance) that will
@@ -154,28 +160,39 @@ public interface ICredentialService
     /// <summary>Confirms TOTP setup with the user's first code, activates MFA, and returns one-time recovery codes.</summary>
     /// <param name="userId">The user confirming TOTP enrollment.</param>
     /// <param name="code">The first 6-digit TOTP code from the authenticator app.</param>
+    /// <param name="ipAddress">The requesting IP address, recorded on the audit entry.</param>
+    /// <param name="userAgent">The User-Agent header of the request, recorded on the audit entry.</param>
     /// <param name="ct">Cancellation token.</param>
     /// <returns>A <see cref="RecoveryCodesResult"/> containing the plaintext recovery codes to display once.</returns>
     /// <exception cref="BedrockValidationException">Thrown when the TOTP code does not match the stored secret.</exception>
-    Task<RecoveryCodesResult> ConfirmTotpAsync(Guid userId, string code, CancellationToken ct = default);
+    Task<RecoveryCodesResult> ConfirmTotpAsync(
+        Guid userId, string code, string ipAddress, string userAgent, CancellationToken ct = default);
 
     /// <summary>Activates email or SMS OTP as the MFA method and returns one-time recovery codes.</summary>
     /// <param name="userId">The user enrolling OTP-based MFA.</param>
     /// <param name="method">The OTP delivery method: <see cref="MfaMethod.EmailOtp"/> or <see cref="MfaMethod.SmsOtp"/>.</param>
+    /// <param name="ipAddress">The requesting IP address, recorded on the audit entry.</param>
+    /// <param name="userAgent">The User-Agent header of the request, recorded on the audit entry.</param>
     /// <param name="ct">Cancellation token.</param>
     /// <returns>A <see cref="RecoveryCodesResult"/> containing the plaintext recovery codes to display once.</returns>
-    Task<RecoveryCodesResult> SetupOtpAsync(Guid userId, MfaMethod method, CancellationToken ct = default);
+    Task<RecoveryCodesResult> SetupOtpAsync(
+        Guid userId, MfaMethod method, string ipAddress, string userAgent, CancellationToken ct = default);
 
     /// <summary>Regenerates backup recovery codes, invalidating any previously issued codes.</summary>
     /// <param name="userId">The user requesting new recovery codes.</param>
+    /// <param name="ipAddress">The requesting IP address, recorded on the audit entry.</param>
+    /// <param name="userAgent">The User-Agent header of the request, recorded on the audit entry.</param>
     /// <param name="ct">Cancellation token.</param>
     /// <returns>A <see cref="RecoveryCodesResult"/> containing the new plaintext recovery codes to display once.</returns>
-    Task<RecoveryCodesResult> RegenerateRecoveryCodesAsync(Guid userId, CancellationToken ct = default);
+    Task<RecoveryCodesResult> RegenerateRecoveryCodesAsync(
+        Guid userId, string ipAddress, string userAgent, CancellationToken ct = default);
 
     /// <summary>Disables MFA for the user and invalidates all recovery codes.</summary>
     /// <param name="userId">The user disabling MFA.</param>
+    /// <param name="ipAddress">The requesting IP address, recorded on the audit entry.</param>
+    /// <param name="userAgent">The User-Agent header of the request, recorded on the audit entry.</param>
     /// <param name="ct">Cancellation token.</param>
-    Task DisableMfaAsync(Guid userId, CancellationToken ct = default);
+    Task DisableMfaAsync(Guid userId, string ipAddress, string userAgent, CancellationToken ct = default);
 
     /// <summary>Returns how many unused recovery codes the user has remaining.</summary>
     /// <param name="userId">The user to query.</param>
@@ -223,6 +240,17 @@ public interface ICredentialService
     /// an immutable audit entry. Audit rows are intentionally retained as the security record.
     /// </summary>
     /// <param name="userId">The user whose credential should be anonymized.</param>
+    /// <param name="ipAddress">
+    /// The caller's IP, or the conventional literal <c>"admin"</c> for an admin-triggered erasure
+    /// (matching every <c>BedrockAdminService</c> action's own convention) -- without a real
+    /// caller distinguishing value, this is the one destructive admin-reachable action whose
+    /// audit trail couldn't answer "who did this," unlike every sibling admin action.
+    /// </param>
+    /// <param name="adminId">
+    /// The acting admin's id when this erasure was admin-triggered, or <see langword="null"/>
+    /// for a self-service "delete my account" request. Recorded as the audit entry's metadata,
+    /// mirroring <c>BedrockAdminService</c>'s own <c>metadata: adminId.ToString()</c> convention.
+    /// </param>
     /// <param name="ct">Cancellation token.</param>
-    Task AnonymizeAsync(Guid userId, CancellationToken ct = default);
+    Task AnonymizeAsync(Guid userId, string ipAddress, string? adminId = null, CancellationToken ct = default);
 }

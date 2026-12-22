@@ -35,7 +35,11 @@ public sealed class BedrockMfaController : ControllerBase
         CancellationToken ct)
     {
         var userId = Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
-        var result = await _credentials.ConfirmTotpAsync(userId, request.Code, ct);
+        var ip = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        var userAgent = Request.Headers.UserAgent.ToString();
+        if (string.IsNullOrWhiteSpace(userAgent)) userAgent = "unknown";
+
+        var result = await _credentials.ConfirmTotpAsync(userId, request.Code, ip, userAgent, ct);
         return Ok(BedrockResponse<RecoveryCodesResponse>.Ok(new RecoveryCodesResponse(result.Codes)));
     }
 
@@ -47,7 +51,11 @@ public sealed class BedrockMfaController : ControllerBase
         CancellationToken ct)
     {
         var userId = Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
-        var result = await _credentials.SetupOtpAsync(userId, request.Method, ct);
+        var ip = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        var userAgent = Request.Headers.UserAgent.ToString();
+        if (string.IsNullOrWhiteSpace(userAgent)) userAgent = "unknown";
+
+        var result = await _credentials.SetupOtpAsync(userId, request.Method, ip, userAgent, ct);
         return Ok(BedrockResponse<RecoveryCodesResponse>.Ok(new RecoveryCodesResponse(result.Codes)));
     }
 
@@ -70,7 +78,11 @@ public sealed class BedrockMfaController : ControllerBase
         CancellationToken ct)
     {
         var userId = Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
-        var result = await _credentials.RegenerateRecoveryCodesAsync(userId, ct);
+        var ip = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        var userAgent = Request.Headers.UserAgent.ToString();
+        if (string.IsNullOrWhiteSpace(userAgent)) userAgent = "unknown";
+
+        var result = await _credentials.RegenerateRecoveryCodesAsync(userId, ip, userAgent, ct);
         return Ok(BedrockResponse<RecoveryCodesResponse>.Ok(new RecoveryCodesResponse(result.Codes)));
     }
 
@@ -80,7 +92,11 @@ public sealed class BedrockMfaController : ControllerBase
     public async Task<ActionResult<BedrockResponse>> DisableMfa(CancellationToken ct)
     {
         var userId = Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
-        await _credentials.DisableMfaAsync(userId, ct);
+        var ip = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        var userAgent = Request.Headers.UserAgent.ToString();
+        if (string.IsNullOrWhiteSpace(userAgent)) userAgent = "unknown";
+
+        await _credentials.DisableMfaAsync(userId, ip, userAgent, ct);
         return Ok(BedrockResponse.Ok());
     }
 }

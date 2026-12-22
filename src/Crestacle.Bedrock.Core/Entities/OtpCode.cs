@@ -28,6 +28,15 @@ public sealed class OtpCode
     public string? TenantId { get; private set; }
     public DateTime CreatedAt { get; private set; }
 
+    /// <summary>
+    /// Optimistic concurrency token. Without this, two concurrent requests presenting the same
+    /// OTP code can both load the record, both pass <see cref="IsActive"/>, both call
+    /// <see cref="MarkUsed"/>, and both save successfully -- defeating single-use enforcement
+    /// of the code. Same TOCTOU shape <see cref="StepUpChallenge"/> was already given a
+    /// <c>RowVersion</c> for.
+    /// </summary>
+    public byte[]? RowVersion { get; private set; }
+
     // -------------------------------------------------------------------------
     // Factory
     // -------------------------------------------------------------------------

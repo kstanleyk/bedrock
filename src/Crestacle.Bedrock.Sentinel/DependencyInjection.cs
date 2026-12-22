@@ -1,5 +1,6 @@
 using Crestacle.Bedrock.AspNetCore;
 using Crestacle.Bedrock.AspNetCore.Extensions;
+using Crestacle.Bedrock.Core.Defaults;
 using Crestacle.Bedrock.Core.Interfaces.Services;
 using Crestacle.Bedrock.EntityFramework;
 using Crestacle.Bedrock.EntityFramework.Extensions;
@@ -42,9 +43,16 @@ public static class DependencyInjection
 
         // Replace Sentinel's NullTenantContext with an adapter that reads from Bedrock's
         // ITenantContext, ensuring both libraries see the same tenant on every request.
+        //
+        // Bedrock's own ITenantContext is opt-in -- AddBedrockAspNetCore()/AddBedrockEntityFramework()
+        // never register one by default, only the host's explicit WithTenantContext<T>() does (see
+        // BedrockContext, which falls back to NullTenantContext the same way). Using
+        // GetRequiredService here would make every single-tenant Bedrock+Sentinel app -- the
+        // documented "no action required" default -- throw on the first permission check. Fall back
+        // to Bedrock's own NullTenantContext default instead, matching BedrockContext's tolerance.
         builder.Services.RemoveAll<SentinelTenant>();
         builder.Services.AddScoped<SentinelTenant>(sp =>
-            new BedrockTenantContextAdapter(sp.GetRequiredService<BedrockTenant>()));
+            new BedrockTenantContextAdapter(sp.GetService<BedrockTenant>() ?? new NullTenantContext()));
 
         return builder;
     }

@@ -54,6 +54,35 @@ public static class ModelBuilderExtensions
         builder.Entity<Role>().Ignore(r => r.RowVersion);
         builder.Entity<PendingAssignment>().Ignore(pa => pa.RowVersion);
 
+        // UserRoleConfiguration's two partial unique indexes are written in SQL Server's filter
+        // dialect (bracketed identifiers) by default. PostgreSQL quotes identifiers with double
+        // quotes instead, so the same filter string is not portable — redefine both here with
+        // the correct quoting for this provider.
+        builder.Entity<UserRole>()
+            .HasIndex(ur => new { ur.TenantId, ur.UserId, ur.RoleId })
+            .HasFilter("\"RemovedOn\" IS NULL AND \"TenantId\" IS NOT NULL");
+        builder.Entity<UserRole>()
+            .HasIndex(ur => new { ur.UserId, ur.RoleId })
+            .HasFilter("\"RemovedOn\" IS NULL AND \"TenantId\" IS NULL");
+
+        // Same dialect-portability fix as UserRole's two indexes above, for RoleConfiguration's
+        // two partial unique indexes on Role.Name.
+        builder.Entity<Role>()
+            .HasIndex(r => new { r.TenantId, r.Name })
+            .HasFilter("\"TenantId\" IS NOT NULL");
+        builder.Entity<Role>()
+            .HasIndex(r => r.Name)
+            .HasFilter("\"TenantId\" IS NULL");
+
+        // Same dialect-portability fix as above, for PermissionConflictConfiguration's two
+        // partial unique indexes.
+        builder.Entity<PermissionConflict>()
+            .HasIndex(pc => new { pc.TenantId, pc.PermissionIdA, pc.PermissionIdB })
+            .HasFilter("\"TenantId\" IS NOT NULL");
+        builder.Entity<PermissionConflict>()
+            .HasIndex(pc => new { pc.PermissionIdA, pc.PermissionIdB })
+            .HasFilter("\"TenantId\" IS NULL");
+
         return builder;
     }
 

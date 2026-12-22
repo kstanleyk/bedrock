@@ -2,6 +2,7 @@ using System.ComponentModel.DataAnnotations;
 using Crestacle.Sentinel.AspNetCore.Authorization;
 using Crestacle.Sentinel.Core.Authorization;
 using Crestacle.Sentinel.Core.DTOs;
+using Crestacle.Sentinel.Core.Exceptions;
 using Crestacle.Sentinel.Core.Interfaces;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -33,6 +34,7 @@ public sealed class ConflictsController(IPermissionConflictRepository conflictRe
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
     public async Task<IActionResult> AddConflict(
         [FromBody] AddConflictRequest request,
         CancellationToken cancellationToken)
@@ -43,7 +45,15 @@ public sealed class ConflictsController(IPermissionConflictRepository conflictRe
         if (string.Equals(request.PermissionIdA, request.PermissionIdB, StringComparison.OrdinalIgnoreCase))
             return BadRequest(new { error = "A permission cannot conflict with itself." });
 
-        await conflictRepository.AddConflictAsync(request.PermissionIdA, request.PermissionIdB, cancellationToken);
+        try
+        {
+            await conflictRepository.AddConflictAsync(request.PermissionIdA, request.PermissionIdB, cancellationToken);
+        }
+        catch (SentinelConcurrencyException)
+        {
+            return Conflict(new { error = "Another request is adding a conflict pair concurrently. Please retry." });
+        }
+
         return Ok();
     }
 

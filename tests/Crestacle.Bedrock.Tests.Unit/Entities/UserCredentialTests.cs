@@ -37,6 +37,24 @@ public sealed class UserCredentialTests
         credential.LockoutEnd.Should().BeNull();
     }
 
+    [Fact]
+    public void SetPassword_AfterExpirePassword_ClearsPasswordExpiresAt()
+    {
+        // Regression: ExpirePassword sets PasswordExpiresAt, and nothing else ever cleared it
+        // back to null -- once login enforcement started checking IsPasswordExpired(), setting
+        // a brand-new password (self-service reset, forgot-password, or a second admin reset)
+        // could never actually un-expire the account, permanently locking it out of every
+        // password-based login with no recovery path.
+        var credential = CreateCredential();
+        credential.ExpirePassword();
+        credential.IsPasswordExpired().Should().BeTrue();
+
+        credential.SetPassword("new-hash");
+
+        credential.IsPasswordExpired().Should().BeFalse();
+        credential.PasswordExpiresAt.Should().BeNull();
+    }
+
     private static readonly LockoutOptions FixedOptions = new()
     {
         MaxFailedAttempts = 5,

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Crestacle.Bedrock.AspNetCore.Extensions;
+using Crestacle.Bedrock.Core;
 using Crestacle.Bedrock.Core.Exceptions;
 using Crestacle.Bedrock.Core.Interfaces.Services;
 using Crestacle.Bedrock.Core.Options;
@@ -227,6 +228,134 @@ public sealed class RefreshTokenServiceTests : IDisposable
                 System.Text.Encoding.UTF8.GetBytes(newPair.RefreshToken))).ToLowerInvariant();
 
         _context.Sessions.Any(s => s.UserId == userId && s.TokenHash == newHash).Should().BeTrue();
+    }
+
+    // -------------------------------------------------------------------------
+    // IdleTimeout
+    // -------------------------------------------------------------------------
+
+    /// <summary>
+    /// Builds an isolated service provider with <c>Session.IdleTimeout</c> configured — the
+    /// shared <see cref="_service"/> above is built with it left <c>null</c> (disabled), same
+    /// as <see cref="IssueAsync_ConcurrentCallsAtLimit_NeverExceedsMaxConcurrentSessions"/>'s own
+    /// isolated-provider pattern for a non-default <c>SessionOptions</c> value.
+    /// </summary>
+    private static (IRefreshTokenService Service, ICredentialService Credentials, IBedrockCache Cache,
+        TestBedrockContext Context, Microsoft.Data.Sqlite.SqliteConnection Connection) BuildWithIdleTimeout(
+        TimeSpan idleTimeout)
+    {
+        var (context, conn) = DbContextFactory.Create();
+        var sp = new ServiceCollection()
+            .AddLogging()
+            .AddMemoryCache()
+            .AddSingleton<IBedrockCache, MemoryBedrockCache>()
+            .AddSingleton<BedrockContext>(context)
+            .AddBedrockEntityFramework<BedrockContext>()
+            .AddBedrockAspNetCore(opts =>
+            {
+                opts.Jwt.SigningKey = TestSigningKey;
+                opts.Jwt.Issuer = "test";
+                opts.Jwt.Audience = "test";
+                opts.Password.MinLength = 12;
+                opts.Session.IdleTimeout = idleTimeout;
+            })
+            .BuildServiceProvider();
+
+        return (sp.GetRequiredService<IRefreshTokenService>(),
+                sp.GetRequiredService<ICredentialService>(),
+                sp.GetRequiredService<IBedrockCache>(),
+                context, conn);
+    }
+
+    /// <summary>Decodes the unvalidated `sid` claim from an access token — test-only helper,
+    /// mirroring how RefreshTokenService/the JWT bearer event read it in production.</summary>
+    private static string ExtractSid(string accessToken) =>
+        new System.IdentityModel.Tokens.Jwt.JwtSecurityTokenHandler()
+            .ReadJwtToken(accessToken)
+            .Claims.First(c => c.Type == "sid").Value;
+
+    [Fact]
+    public async Task IssueAsync_IdleTimeoutConfigured_SeedsIdleMarkerSoImmediateRefreshSucceeds()
+    {
+        var (service, credentials, cache, context, conn) =
+            BuildWithIdleTimeout(TimeSpan.FromMinutes(20));
+        using var _ = context;
+        using var __ = conn;
+
+        var userId = Guid.NewGuid();
+        await credentials.RegisterAsync(userId, "idle-seed@example.com", ValidPassword);
+        var pair = await service.IssueAsync(userId, "idle-seed@example.com", [],
+            "127.0.0.1", "Agent", "fp1");
+
+        var sid = ExtractSid(pair.AccessToken);
+        (await cache.ExistsAsync($"Bedrock:idle:{sid}")).Should().BeTrue(
+            "login is unambiguous real presence and must seed the idle marker immediately");
+
+        // An immediate refresh (well within the 20-minute window) must not be rejected as idle.
+        var act = async () => await service.RefreshAsync(pair.RefreshToken, "127.0.0.1", "Agent", "fp1");
+        await act.Should().NotThrowAsync();
+    }
+
+    [Fact]
+    public async Task RefreshAsync_IdleMarkerExpired_ThrowsSessionIdleTimeoutValidation()
+    {
+        var (service, credentials, _, context, conn) =
+            BuildWithIdleTimeout(TimeSpan.FromMilliseconds(50));
+        using var _ = context;
+        using var __ = conn;
+
+        var userId = Guid.NewGuid();
+        await credentials.RegisterAsync(userId, "idle-expired@example.com", ValidPassword);
+        var pair = await service.IssueAsync(userId, "idle-expired@example.com", [],
+            "127.0.0.1", "Agent", "fp1");
+
+        await Task.Delay(200); // well past the 50 ms idle window, no heartbeat sent
+
+        var act = async () => await service.RefreshAsync(pair.RefreshToken, "127.0.0.1", "Agent", "fp1");
+        var ex = await act.Should().ThrowAsync<BedrockValidationException>();
+        ex.Which.Code.Should().Be(BedrockErrorCodes.SessionIdleTimeout);
+    }
+
+    [Fact]
+    public async Task RefreshAsync_IdleMarkerRefreshedByHeartbeat_SucceedsPastTheOriginalWindow()
+    {
+        // Simulates the heartbeat endpoint's own write (BedrockAuthController.Heartbeat) directly
+        // against the cache, since this is a service-layer test with no HTTP pipeline — the
+        // production write is `cache.SetAsync("Bedrock:idle:" + sid, "1", IdleTimeout, ct)`.
+        var (service, credentials, cache, context, conn) =
+            BuildWithIdleTimeout(TimeSpan.FromMilliseconds(150));
+        using var _ = context;
+        using var __ = conn;
+
+        var userId = Guid.NewGuid();
+        await credentials.RegisterAsync(userId, "idle-heartbeat@example.com", ValidPassword);
+        var pair = await service.IssueAsync(userId, "idle-heartbeat@example.com", [],
+            "127.0.0.1", "Agent", "fp1");
+        var sid = ExtractSid(pair.AccessToken);
+
+        await Task.Delay(100); // inside the original 150 ms window
+        await cache.SetAsync($"Bedrock:idle:{sid}", "1", TimeSpan.FromMilliseconds(150));
+        await Task.Delay(100); // now 200 ms since login, but only 100 ms since the heartbeat
+
+        var act = async () => await service.RefreshAsync(pair.RefreshToken, "127.0.0.1", "Agent", "fp1");
+        await act.Should().NotThrowAsync(
+            "the heartbeat extended the idle window past login's original 150 ms TTL");
+    }
+
+    [Fact]
+    public async Task RefreshAsync_IdleTimeoutNotConfigured_NeverRejectsForInactivity()
+    {
+        // _service (the class-level instance) is built with Session.IdleTimeout left null —
+        // confirms the feature is fully inert by default, matching every other test in this
+        // file that already exercises RefreshAsync with no idle configuration.
+        var userId = await RegisterAndGetUserIdAsync("idle-disabled@example.com");
+        var pair = await _service.IssueAsync(userId, "idle-disabled@example.com", [],
+            "127.0.0.1", "Agent", "fp1");
+
+        await Task.Delay(200); // would exceed any of the short windows used above
+
+        var act = async () => await _service.RefreshAsync(pair.RefreshToken, "127.0.0.1", "Agent", "fp1");
+        await act.Should().NotThrowAsync();
     }
 
     // -------------------------------------------------------------------------

@@ -69,6 +69,17 @@ internal sealed class StepUpService : IStepUpService
         var credential = await _credentialRepo.GetByUserIdAsync(userId, ct)
             ?? throw new BedrockValidationException("User not found.");
 
+        // Matching every other auth-adjacent path's lockout/suspension gate -- without this, a
+        // currently-valid session on an account that just got administratively suspended or
+        // locked out could still initiate (and, via VerifyAsync below, complete) step-up
+        // re-authentication, which guards account deletion, password change, MFA-disable, and
+        // recovery-code regeneration -- exactly the high-sensitivity actions the suspension gate
+        // is meant to block.
+        if (credential.IsLockedOut())
+            throw new BedrockAccountLockedException(credential.LockoutEnd!.Value, credential.IsAdminLocked);
+        if (credential.IsSuspended)
+            throw BedrockAccountLockedException.ForSuspendedAccount();
+
         if (!credential.MfaEnabled || !credential.MfaMethod.HasValue)
             throw new BedrockValidationException("Step-up requires MFA to be enabled.");
 
@@ -119,6 +130,15 @@ internal sealed class StepUpService : IStepUpService
         var credential = await _credentialRepo.GetByUserIdAsync(userId, ct)
             ?? throw new BedrockValidationException("User not found.");
 
+        // Matching InitiateAsync's own gate just above in this file -- without this, a
+        // suspended/locked-out account whose challenge was initiated just before (or whose
+        // lockout/suspension was lifted and reapplied mid-flow) could still complete step-up and
+        // mint a usable JWT for the high-sensitivity actions step-up guards.
+        if (credential.IsLockedOut())
+            throw new BedrockAccountLockedException(credential.LockoutEnd!.Value, credential.IsAdminLocked);
+        if (credential.IsSuspended)
+            throw BedrockAccountLockedException.ForSuspendedAccount();
+
         var verified = false;
 
         switch (challenge.Method)
@@ -166,12 +186,37 @@ internal sealed class StepUpService : IStepUpService
             throw new BedrockValidationException("The step-up code is incorrect.");
         }
 
-        // MarkUsed is deferred to [RequiresStepUp] filter on first protected endpoint use.
-        // Save audit only here; challenge.UsedAt stays null until first use of the JWT.
+        // UsedAt (JWT redemption) is deferred to [RequiresStepUp] filter on first protected
+        // endpoint use -- it stays null until the minted JWT is actually consumed. MarkVerified
+        // is the SEPARATE single-use gate for THIS method: without it, calling VerifyAsync again
+        // against this same still-unredeemed challenge with another independently-valid code
+        // (the next TOTP time-step, or a freshly-issued OTP code for the same purpose) would
+        // mint a second JWT from one approval -- confirmed live. challenge.IsValid's own check
+        // at the top of this method now rejects that on the very next call.
+        challenge.MarkVerified();
+        await _challengeRepo.UpdateAsync(challenge, ct);
+
         await _auditRepo.AddAsync(
             AuditEntry.Create(AuditEventType.StepUpCompleted, ip, userAgent,
                 userId, tenantId: credential.TenantId), ct);
-        await _unitOfWork.SaveChangesAsync(ct);
+
+        try
+        {
+            await _unitOfWork.SaveChangesAsync(ct);
+        }
+        catch (BedrockConcurrencyException)
+        {
+            // Two parallel requests presenting two different, independently-valid codes for the
+            // same still-unverified challenge can both load it (separate per-request DbContexts)
+            // before either save commits, both verify, and both call challenge.MarkVerified() --
+            // minting two step-up JWTs from one single approval. RowVersion makes the loser's
+            // save fail here
+            // instead of silently succeeding twice -- surfaced identically to an incorrect code,
+            // since by the time this save lands, the code is no longer usable from this
+            // caller's perspective.
+            throw new BedrockValidationException("The step-up code is incorrect.");
+        }
+
         await _eventPublisher.PublishAsync(new StepUpCompletedEvent(userId, ip, DateTime.UtcNow), ct);
 
         return _tokenService.GenerateStepUpToken(challenge.Id, userId);

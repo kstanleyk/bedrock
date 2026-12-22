@@ -157,6 +157,79 @@ public sealed class ApiKeyTests : IDisposable
     }
 
     // -------------------------------------------------------------------------
+    // Account locked — the key itself was never revoked, but the account is locked
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task UseApiKey_AfterAccountIsLockedOut_Returns401()
+    {
+        // An admin lock (or a self-triggered lockout) must cut off an existing API key too --
+        // without this, an admin "lock this account now" has zero effect on anyone who already
+        // holds an active key, since the key itself was never revoked.
+        var email = "apikey-lockout@example.com";
+        var token = await RegisterActivateAndLoginAsync(email);
+        _client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var createResponse = await _client.PostAsJsonAsync(
+            "/api/bedrock/account/api-keys", new CreateApiKeyRequest("lockout-test"));
+        var rawKey = (await ReadBedrockResponseAsync<CreateApiKeyResponse>(createResponse)).Data!.RawKey;
+        _client.DefaultRequestHeaders.Authorization = null;
+
+        // Confirm the key works before the lockout.
+        _client.DefaultRequestHeaders.Add("X-Api-Key", rawKey);
+        (await _client.GetAsync("/api/bedrock/account/api-keys")).StatusCode.Should().Be(HttpStatusCode.OK);
+        _client.DefaultRequestHeaders.Remove("X-Api-Key");
+
+        // Trip a self-triggered lockout via repeated failed logins (default MaxFailedAttempts = 5)
+        // -- the key itself is never touched by this path.
+        for (var i = 0; i < 5; i++)
+            await _client.PostAsJsonAsync("/api/bedrock/auth/login", new LoginRequest(email, "WrongPassword1!"));
+
+        _client.DefaultRequestHeaders.Add("X-Api-Key", rawKey);
+        var response = await _client.GetAsync("/api/bedrock/account/api-keys");
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized,
+            "a locked-out account's API key must stop authenticating even though the key itself was never revoked");
+        _client.DefaultRequestHeaders.Remove("X-Api-Key");
+    }
+
+    [Fact]
+    public async Task UseApiKey_AfterAccountIsAnonymized_Returns401()
+    {
+        // Regression: AnonymizeAsync (GDPR/CCPA "delete my account") scrubs email/password/MFA
+        // and revokes refresh tokens, but never touched API keys at all -- credential.Status was
+        // write-only dead state nothing ever read, so a key issued before erasure kept
+        // authenticating indefinitely (ApiKey has no default expiry) for an account whose other
+        // credentials were just scrubbed, with no way to revoke it afterward (the real email/
+        // password are gone, so the legitimate owner can't even self-service revoke it).
+        var email = "apikey-anonymize@example.com";
+        var token = await RegisterActivateAndLoginAsync(email);
+        _client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var createResponse = await _client.PostAsJsonAsync(
+            "/api/bedrock/account/api-keys", new CreateApiKeyRequest("anonymize-test"));
+        var rawKey = (await ReadBedrockResponseAsync<CreateApiKeyResponse>(createResponse)).Data!.RawKey;
+
+        // Confirm the key works before the account is deleted.
+        _client.DefaultRequestHeaders.Add("X-Api-Key", rawKey);
+        (await _client.GetAsync("/api/bedrock/account/api-keys")).StatusCode.Should().Be(HttpStatusCode.OK);
+        _client.DefaultRequestHeaders.Remove("X-Api-Key");
+
+        var deleteRequest = new HttpRequestMessage(HttpMethod.Delete, "/api/bedrock/account")
+        {
+            Content = JsonContent.Create(new DeleteAccountRequest(Password)),
+        };
+        var deleteResponse = await _client.SendAsync(deleteRequest);
+        deleteResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        _client.DefaultRequestHeaders.Authorization = null;
+
+        _client.DefaultRequestHeaders.Add("X-Api-Key", rawKey);
+        var response = await _client.GetAsync("/api/bedrock/account/api-keys");
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized,
+            "an anonymized account's API key must stop authenticating even though the key itself was never revoked");
+        _client.DefaultRequestHeaders.Remove("X-Api-Key");
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 

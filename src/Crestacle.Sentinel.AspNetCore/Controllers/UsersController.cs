@@ -1,6 +1,7 @@
 using Crestacle.Sentinel.AspNetCore.Authorization;
 using Crestacle.Sentinel.Core.Authorization;
 using Crestacle.Sentinel.Core.DTOs;
+using Crestacle.Sentinel.Core.Enums;
 using Crestacle.Sentinel.Core.Exceptions;
 using Crestacle.Sentinel.Core.Interfaces;
 using Microsoft.AspNetCore.Http;
@@ -73,6 +74,13 @@ public sealed class UsersController(
         if (request.ExpiresOn.HasValue && request.ExpiresOn.Value <= DateTime.UtcNow)
             return BadRequest(new { error = "expiresOn must be a future date." });
 
+        // Guard: Internal roles are immutable via the API -- mirrors RolesController's own
+        // IsProtectedRoleAsync guard on permission mutation. Without this, an Internal role could
+        // be attached to an arbitrary user through this endpoint even though its permission set
+        // can never be changed through the API.
+        if (await IsProtectedRoleAsync(request.RoleId, cancellationToken))
+            return Forbid();
+
         // Guard: an actor cannot modify their own role assignments.
         if (await IsSelfAsync(id, cancellationToken))
             return Forbid();
@@ -86,10 +94,20 @@ public sealed class UsersController(
 
         // 4-Eyes: if the target role requires dual approval, create a pending request instead.
         // ExpiresOn is preserved so the approver creates a time-bound assignment.
+        // RequiresDualApprovalAsync is tenant-filtered (returns false for a foreign-tenant role),
+        // which routes a foreign-tenant role to AddRoleAsync below instead -- its own ownership
+        // check there is what actually rejects it with a 404.
         if (await roleRepository.RequiresDualApprovalAsync(request.RoleId, cancellationToken))
         {
-            var pending = await pendingAssignmentRepository.CreateAsync(id, request.RoleId, request.ExpiresOn, cancellationToken);
-            return Accepted(new { pendingAssignmentId = pending.Id });
+            try
+            {
+                var pending = await pendingAssignmentRepository.CreateAsync(id, request.RoleId, request.ExpiresOn, cancellationToken);
+                return Accepted(new { pendingAssignmentId = pending.Id });
+            }
+            catch (SentinelNotFoundException ex)
+            {
+                return NotFound(new { error = ex.Message });
+            }
         }
 
         try
@@ -114,12 +132,22 @@ public sealed class UsersController(
         Guid roleId,
         CancellationToken cancellationToken)
     {
+        // Guard: Internal roles are immutable via the API.
+        if (await IsProtectedRoleAsync(roleId, cancellationToken))
+            return Forbid();
+
         // Guard: an actor cannot modify their own role assignments.
         if (await IsSelfAsync(id, cancellationToken))
             return Forbid();
 
         await userRepository.RemoveRoleAsync(id, roleId, cancellationToken);
         return Ok();
+    }
+
+    private async Task<bool> IsProtectedRoleAsync(Guid roleId, CancellationToken ct)
+    {
+        var type = await roleRepository.GetRoleTypeAsync(roleId, ct);
+        return type == RoleType.Internal;
     }
 
     private async Task<bool> IsSelfAsync(Guid targetUserId, CancellationToken ct)

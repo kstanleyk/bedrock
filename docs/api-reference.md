@@ -155,11 +155,13 @@ Exchanges a refresh token for a new access/refresh token pair. The old refresh t
 The refresh token is normally delivered and read back via an `HttpOnly`, `Secure` cookie
 (`Login`/`Refresh`/`Verify2FA`/passkey-login all set it; `Refresh`/`Revoke` both read it from
 `Request.Cookies` first, falling back to `refreshToken` in the JSON body if the cookie is absent).
-The cookie's name and `Path` come from `SessionOptions.RefreshCookieName` /
-`SessionOptions.RefreshCookiePath` (realm-scoped — resolved per request from the `Host` header via
-`IBedrockRealmProvider`, falling back to the base options when the host doesn't match a configured
-realm); its `SameSite` attribute comes from `SessionOptions.RefreshCookieSameSite`
-(`Strict`/`Lax`/`None`, default `None`) and is **not** realm-scoped — one value applies to every
+The cookie's name comes from `SessionOptions.RefreshCookieName` (realm-scoped — resolved per
+request from the `Host` header via `IBedrockRealmProvider`, falling back to the base option when
+the host doesn't match a configured realm). Its `Path` comes from `SessionOptions.RefreshCookiePath`
+and is **not** realm-scoped — `BedrockRealm` has no `RefreshCookiePath` property at all, since the
+built-in controllers mount at the same route regardless of which realm handled the request, so a
+single global `Path` is correct. Its `SameSite` attribute comes from `SessionOptions.RefreshCookieSameSite`
+(`Strict`/`Lax`/`None`, default `None`) and is likewise **not** realm-scoped — one value applies to every
 realm in a given deployment. See `docs/configuration-reference.md`'s `SessionOptions` entry for the
 full default rationale.
 

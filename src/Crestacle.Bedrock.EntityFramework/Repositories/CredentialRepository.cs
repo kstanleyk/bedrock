@@ -15,9 +15,15 @@ internal sealed class CredentialRepository : ICredentialRepository
         => await _context.UserCredentials.AsNoTracking()
             .FirstOrDefaultAsync(c => c.UserId == userId, ct);
 
+    // Case-insensitive via NormalizedEmail (see its own doc comment) rather than comparing
+    // Email.ToLower() client/server-side: that comparison alone cannot be backed by a real
+    // database unique constraint (every real mail provider treats the local part
+    // case-insensitively, but SQL's ordinal column comparison can't express that), which is
+    // exactly how two concurrent registrations of differently-cased variants of the same
+    // address could both pass ExistsByEmailAsync's old check and both insert successfully.
     public async Task<UserCredential?> GetByEmailAsync(string email, CancellationToken ct = default)
         => await _context.UserCredentials.AsNoTracking()
-            .FirstOrDefaultAsync(c => c.Email == email, ct);
+            .FirstOrDefaultAsync(c => c.NormalizedEmail == email.ToUpperInvariant(), ct);
 
     public async Task AddAsync(UserCredential credential, CancellationToken ct = default)
         => await _context.UserCredentials.AddAsync(credential, ct);
@@ -61,7 +67,7 @@ internal sealed class CredentialRepository : ICredentialRepository
     }
 
     public async Task<bool> ExistsByEmailAsync(string email, CancellationToken ct = default)
-        => await _context.UserCredentials.AnyAsync(c => c.Email == email, ct);
+        => await _context.UserCredentials.AnyAsync(c => c.NormalizedEmail == email.ToUpperInvariant(), ct);
 
     public async Task<PagedResult<CredentialSummary>> GetPagedAsync(
         int page, int pageSize, CancellationToken ct = default)

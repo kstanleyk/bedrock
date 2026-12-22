@@ -82,6 +82,7 @@ internal sealed partial class AnomalyDetector : IAnomalyDetector
         string fingerprint,
         string ipBlock,
         string userAgent,
+        string? tenantId = null,
         CancellationToken ct = default)
     {
         var existing = await _deviceRepo.GetByFingerprintAsync(userId, fingerprint, ct);
@@ -92,7 +93,7 @@ internal sealed partial class AnomalyDetector : IAnomalyDetector
         }
         else
         {
-            await _deviceRepo.AddAsync(KnownDevice.Create(userId, fingerprint, ipBlock, userAgent), ct);
+            await _deviceRepo.AddAsync(KnownDevice.Create(userId, fingerprint, ipBlock, userAgent, tenantId), ct);
         }
 
         // Cache update is immediate — no unit-of-work needed

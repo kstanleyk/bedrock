@@ -13,6 +13,7 @@ internal sealed partial class SessionService : ISessionService
 
     private readonly ISessionRepository _sessionRepo;
     private readonly IRefreshTokenRepository _refreshTokenRepo;
+    private readonly ICredentialRepository _credentialRepo;
     private readonly IAuditRepository _auditRepo;
     private readonly IBedrockUnitOfWork _unitOfWork;
     private readonly IBedrockCache _cache;
@@ -21,6 +22,7 @@ internal sealed partial class SessionService : ISessionService
     public SessionService(
         ISessionRepository sessionRepo,
         IRefreshTokenRepository refreshTokenRepo,
+        ICredentialRepository credentialRepo,
         IAuditRepository auditRepo,
         IBedrockUnitOfWork unitOfWork,
         IBedrockCache cache,
@@ -28,6 +30,7 @@ internal sealed partial class SessionService : ISessionService
     {
         _sessionRepo = sessionRepo;
         _refreshTokenRepo = refreshTokenRepo;
+        _credentialRepo = credentialRepo;
         _auditRepo = auditRepo;
         _unitOfWork = unitOfWork;
         _cache = cache;
@@ -80,8 +83,18 @@ internal sealed partial class SessionService : ISessionService
 
         await _refreshTokenRepo.RevokeAllForUserAsync(userId, ip, ct);
         await _sessionRepo.RevokeAllForUserAsync(userId, ip, ct);
+        // Prefer an active session's own tenant (same source RevokeSessionAsync uses above),
+        // but fall back to the user's own credential when there are no active sessions to read
+        // from (the last one already expired naturally, or the caller is revoking an
+        // already-empty set as a precaution) -- activeSessions.FirstOrDefault()?.TenantId alone
+        // evaluates to null in that case, and BedrockContext's query filter treats a null-tenant
+        // AuditEntry as visible to every tenant, not hidden from any, so it would otherwise leak
+        // this "all sessions revoked" event into every OTHER tenant's own audit log view.
+        var tenantId = activeSessions.FirstOrDefault()?.TenantId
+            ?? (await _credentialRepo.GetByUserIdAsync(userId, ct))?.TenantId;
         await _auditRepo.AddAsync(
-            AuditEntry.Create(AuditEventType.SessionRevoked, ip, "unknown", userId), ct);
+            AuditEntry.Create(AuditEventType.SessionRevoked, ip, "unknown",
+                userId, tenantId: tenantId), ct);
         await _unitOfWork.SaveChangesAsync(ct);
         LogAllSessionsRevoked(_logger, userId);
 

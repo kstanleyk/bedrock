@@ -25,7 +25,7 @@ public sealed class UserRepositoryTests
     private static IPermissionCache NullCache()
     {
         var cache = Substitute.For<IPermissionCache>();
-        cache.GetAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+        cache.GetAsync(Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
              .Returns((HashSet<string>?)null);
         return cache;
     }

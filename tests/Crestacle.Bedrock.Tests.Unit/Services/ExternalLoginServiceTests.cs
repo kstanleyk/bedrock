@@ -80,6 +80,35 @@ public sealed class ExternalLoginServiceTests
         result.Tokens!.AccessToken.Should().Be("access");
     }
 
+    [Fact]
+    public async Task ExternalLogin_LinkedIdentityIsLockedOut_ThrowsBedrockAccountLockedException()
+    {
+        // Regression: this path used to throw a plain BedrockValidationException ("Account is
+        // locked."), mapping to a generic 400 with no Retry-After header and the wrong error
+        // code -- every other login path (password, refresh, passkey) throws
+        // BedrockAccountLockedException, which maps to 423 Locked with a capped Retry-After
+        // header and BedrockErrorCodes.AccountLocked. A client built against that documented
+        // contract would mishandle a locked account authenticating via a linked external provider.
+        _validator.ProviderName.Returns(Provider);
+        _validator.ValidateAsync(ValidToken, Arg.Any<CancellationToken>())
+            .Returns(new ExternalIdentityClaims(ProviderUserId, Email, null));
+
+        var externalId = ExternalIdentity.Create(UserId, Provider, ProviderUserId);
+        _externalRepo.GetByProviderAsync(Provider, ProviderUserId, Arg.Any<CancellationToken>())
+            .Returns(externalId);
+
+        var credential = MakeCredential();
+        credential.AdminLock();
+        _credentialRepo.GetByUserIdAsync(UserId, Arg.Any<CancellationToken>())
+            .Returns(credential);
+
+        var svc = Build();
+        var act = async () => await svc.ExternalLoginAsync(Provider, ValidToken, "127.0.0.1", "ua");
+
+        await act.Should().ThrowAsync<BedrockAccountLockedException>()
+            .Where(ex => ex.IsAdminLocked);
+    }
+
     // -------------------------------------------------------------------------
     // ExternalLoginAsync — auto-link via email
     // -------------------------------------------------------------------------
@@ -193,6 +222,32 @@ public sealed class ExternalLoginServiceTests
         await _auditRepo.Received(1).AddAsync(
             Arg.Is<AuditEntry>(a => a.EventType == AuditEventType.ExternalIdentityLinked),
             Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Link_SuspendedAccount_ThrowsAccountLockedAndDoesNotAddIdentity()
+    {
+        // Regression: PersistLinkAsync never checked IsLockedOut()/IsSuspended at all, unlike
+        // ResolveAndIssueAsync -- a locked-out or administratively-suspended account could still
+        // link a brand-new external identity to itself, adding a fresh authentication method for
+        // an account that's supposed to be locked out of authenticating at all.
+        _validator.ProviderName.Returns(Provider);
+        _validator.ValidateAsync(ValidToken, Arg.Any<CancellationToken>())
+            .Returns(new ExternalIdentityClaims(ProviderUserId, Email, null));
+
+        _externalRepo.GetByProviderAsync(Provider, ProviderUserId, Arg.Any<CancellationToken>())
+            .Returns((ExternalIdentity?)null);
+
+        var suspended = MakeCredential();
+        suspended.Suspend();
+        _credentialRepo.GetByUserIdAsync(UserId, Arg.Any<CancellationToken>())
+            .Returns(suspended);
+
+        var svc = Build();
+        var act = async () => await svc.LinkExternalIdentityAsync(UserId, Provider, ValidToken);
+
+        await act.Should().ThrowAsync<BedrockAccountLockedException>();
+        await _externalRepo.DidNotReceive().AddAsync(Arg.Any<ExternalIdentity>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]

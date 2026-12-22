@@ -147,6 +147,54 @@ public sealed class CredentialServiceTests : IDisposable
             .WithMessage("*used recently*");
     }
 
+    [Fact]
+    public async Task ChangePasswordAsync_SuspendedAccount_ThrowsAndDoesNotChangeThePassword()
+    {
+        // Regression (round-17): ChangePasswordAsync had no suspension/lockout check at all,
+        // unlike its structural twin ResetPasswordAsync -- a currently-valid session on an
+        // account that just got administratively suspended could still change its own password.
+        var userId = Guid.NewGuid();
+        await _service.RegisterAsync(userId, "change-suspended@example.com", ValidPassword);
+        var credential = _context.UserCredentials.Single(c => c.UserId == userId);
+        var originalHash = credential.PasswordHash;
+        credential.Suspend();
+        await _context.SaveChangesAsync();
+
+        var act = async () => await _service.ChangePasswordAsync(userId, ValidPassword, "NewP@ssword1!", "127.0.0.1");
+        await act.Should().ThrowAsync<BedrockAccountLockedException>();
+
+        _context.UserCredentials.Single(c => c.UserId == userId).PasswordHash.Should().Be(originalHash,
+            "a suspended account's password must not change via a still-valid session");
+    }
+
+    // -------------------------------------------------------------------------
+    // RequestEmailChangeAsync / ConfirmEmailChangeAsync
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task ConfirmEmailChangeAsync_SuspendedAccount_ThrowsAndDoesNotChangeTheEmail()
+    {
+        // Regression (round-17): ConfirmEmailChangeAsync is reached via an [AllowAnonymous]
+        // endpoint (just a valid token, no session) and had no suspension check anywhere on the
+        // path -- an email-change token requested before an account was suspended could still be
+        // redeemed afterward, with zero authentication, to change a suspended account's login email.
+        const string originalEmail = "emailchange-suspended@example.com";
+        const string newEmail = "emailchange-new-address@example.com";
+        var userId = Guid.NewGuid();
+        await _service.RegisterAsync(userId, originalEmail, ValidPassword);
+        await _service.RequestEmailChangeAsync(userId, newEmail, "127.0.0.1", "TestAgent/1.0");
+        var rawToken = CapturingEmailSender.ExtractToken(_emailSender.LastBodyFor(newEmail)!);
+
+        _context.UserCredentials.Single(c => c.UserId == userId).Suspend();
+        await _context.SaveChangesAsync();
+
+        var act = async () => await _service.ConfirmEmailChangeAsync(rawToken);
+        await act.Should().ThrowAsync<BedrockValidationException>();
+
+        _context.UserCredentials.Single(c => c.UserId == userId).Email.Should().Be(originalEmail,
+            "a suspended account's login email must not change via an anonymously-redeemed token");
+    }
+
     // -------------------------------------------------------------------------
     // RequestPasswordResetAsync
     // -------------------------------------------------------------------------
@@ -218,6 +266,31 @@ public sealed class CredentialServiceTests : IDisposable
         await act.Should().ThrowAsync<BedrockValidationException>();
     }
 
+    [Fact]
+    public async Task ResetPasswordAsync_SuspendedAccount_ThrowsValidationAndDoesNotChangeThePassword()
+    {
+        // Regression: ResetPasswordAsync never checked IsSuspended/IsLockedOut at all, unlike
+        // every other auth path in this file -- a password reset silently succeeded (new hash
+        // written, all sessions revoked) for an administratively-suspended account.
+        const string email = "reset-suspended@example.com";
+        var userId = Guid.NewGuid();
+        await _service.RegisterAsync(userId, email, ValidPassword);
+        await _service.ConfirmEmailAsync(CapturingEmailSender.ExtractToken(_emailSender.LastBodyFor(email)!));
+        await _service.RequestPasswordResetAsync(email);
+        var rawToken = CapturingEmailSender.ExtractToken(_emailSender.LastBodyFor(email)!);
+
+        var credential = _context.UserCredentials.Single(c => c.UserId == userId);
+        credential.Suspend();
+        await _context.SaveChangesAsync();
+        var originalHash = credential.PasswordHash;
+
+        var act = async () => await _service.ResetPasswordAsync(rawToken, "NewP@ssword1!", "127.0.0.1");
+        await act.Should().ThrowAsync<BedrockValidationException>();
+
+        _context.UserCredentials.Single(c => c.UserId == userId).PasswordHash.Should().Be(originalHash,
+            "a suspended account's password must not change via reset token redemption");
+    }
+
     // -------------------------------------------------------------------------
     // LoginFirstFactorAsync
     // -------------------------------------------------------------------------
@@ -277,6 +350,38 @@ public sealed class CredentialServiceTests : IDisposable
 
         var credential = _context.UserCredentials.First(c => c.UserId == userId);
         credential.FailedLoginAttempts.Should().Be(0);
+    }
+
+    // -------------------------------------------------------------------------
+    // RequestMagicLinkAsync
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task RequestMagicLinkAsync_SuspendedAccount_DoesNotEmailOrPersistAToken()
+    {
+        // Regression: RequestMagicLinkAsync checked EmailConfirmed/IsLockedOut but not
+        // IsSuspended, unlike every other auth path in this file -- Suspend() (unlike
+        // Anonymize()) leaves the email untouched, so a suspended account still got a
+        // magic-link email sent and a token persisted (VerifyMagicLinkAsync's own IsSuspended
+        // check stops it from ever being redeemed, but it should never be issued in the first
+        // place for a suspended account).
+        const string email = "magiclink-suspended@example.com";
+        var userId = Guid.NewGuid();
+        await _service.RegisterAsync(userId, email, ValidPassword);
+        await _service.ConfirmEmailAsync(CapturingEmailSender.ExtractToken(_emailSender.LastBodyFor(email)!));
+
+        var credential = _context.UserCredentials.Single(c => c.UserId == userId);
+        credential.Suspend();
+        await _context.SaveChangesAsync();
+
+        _emailSender.LastBodyFor(email).Should().NotBeNull(); // from the confirmation step above
+        var bodyBeforeRequest = _emailSender.LastBodyFor(email);
+
+        await _service.RequestMagicLinkAsync(email, "127.0.0.1", "TestAgent/1.0");
+
+        _emailSender.LastBodyFor(email).Should().Be(bodyBeforeRequest, "no magic-link email must be sent to a suspended account");
+        _context.MagicLinkTokens.Count(t => t.UserId == userId).Should().Be(0,
+            "no magic-link token should be persisted for a suspended account");
     }
 
     public void Dispose()

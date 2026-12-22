@@ -95,7 +95,11 @@ public static class BedrockAspNetCoreServiceCollectionExtensions
         // --- Password / credential services ---
         services.AddScoped<IPasswordHasher, Argon2idPasswordHasher>();
         services.AddSingleton<CommonPasswordValidator>();
-        services.AddScoped<IPasswordValidator, DefaultPasswordValidator>();
+        // TryAdd, not AddScoped: a caller may have already registered their own IPasswordValidator
+        // before calling this method (e.g. Crestacle.Bedrock.HaveIBeenPwned's extension, if called
+        // out of its documented "call last" order) -- that registration must win, not be silently
+        // discarded by this unconditional default.
+        services.TryAddScoped<IPasswordValidator, DefaultPasswordValidator>();
         services.AddScoped<IMfaPolicyService, MfaPolicyService>();
         services.AddScoped<IAnomalyDetector, AnomalyDetector>();
         services.AddScoped<ICredentialService, CredentialService>();
@@ -173,6 +177,32 @@ public static class BedrockAspNetCoreServiceCollectionExtensions
                                 ctx.HttpContext.RequestAborted))
                         {
                             ctx.Fail("Access token has been revoked.");
+                            return;
+                        }
+
+                        // Idle-timeout: real-time enforcement independent of the refresh cycle
+                        // (RefreshTokenService.RefreshAsync has its own copy of this check, but
+                        // an access token can easily outlive 20 minutes of real inactivity
+                        // without ever being refreshed). Read-only here too — only the
+                        // heartbeat endpoint and login extend the marker; this check must never
+                        // itself slide the TTL, or every authenticated request (including
+                        // background polling) would silently keep a walked-away session alive.
+                        var idleTimeout = ctx.HttpContext.RequestServices
+                            .GetRequiredService<IOptions<BedrockOptions>>().Value.Session.IdleTimeout;
+                        if (idleTimeout.HasValue)
+                        {
+                            var sid = ctx.Principal?.FindFirstValue("sid");
+                            if (string.IsNullOrEmpty(sid) ||
+                                !await cache.ExistsAsync(
+                                    "Bedrock:idle:" + sid,
+                                    ctx.HttpContext.RequestAborted))
+                            {
+                                // A missing `sid` (token issued before idle-timeout was enabled,
+                                // or an External-IDP-issued token that never propagated it) is
+                                // treated as idle-expired — fails closed, the safe default for a
+                                // security control.
+                                ctx.Fail("Session has been idle too long.");
+                            }
                         }
                     }
                 };
@@ -269,6 +299,10 @@ public static class BedrockAspNetCoreServiceCollectionExtensions
             sp => new CachingBedrockClaimsEnricher(
                 innerFactory(sp),
                 sp.GetRequiredService<IBedrockCache>(),
+                // ITenantContext is opt-in (only WithTenantContext<T>() registers it) -- fall
+                // back to NullTenantContext the same way BedrockContext itself does, so a
+                // single-tenant consumer calling WithClaimsEnricherCache() doesn't throw.
+                sp.GetService<ITenantContext>() ?? new NullTenantContext(),
                 sp.GetRequiredService<IOptions<BedrockOptions>>()),
             descriptor.Lifetime));
 

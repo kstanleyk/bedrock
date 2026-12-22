@@ -1,3 +1,5 @@
+using System.Linq;
+using Crestacle.Bedrock.Core.Defaults;
 using Crestacle.Bedrock.Core.Interfaces.Repositories;
 using Crestacle.Bedrock.Core.Interfaces.Services;
 using Crestacle.Bedrock.EntityFramework.Caching;
@@ -116,7 +118,30 @@ public static class BedrockEntityFrameworkServiceCollectionExtensions
         // guarantee (MaxConcurrentSessions enforcement, JTI-blacklist atomicity) even within
         // one process. IMemoryCache itself is already Singleton; this has no scoped dependency
         // of its own, so Singleton is safe.
-        services.AddSingleton<IBedrockCache, MemoryBedrockCache>();
+        // Previously this was an unconditional AddSingleton, so calling this method AFTER a
+        // caller had already registered a different IBedrockCache (e.g. WithRedisCache(...), or
+        // the caller's own custom implementation) silently discarded it with no error -- DI's
+        // "last registration wins" resolution meant whichever of these two calls ran LAST
+        // determined the real IBedrockCache, regardless of which one the caller actually wanted.
+        // Confirmed live: calling AddBedrockAspNetCore().WithRedisCache(...).Services
+        // .AddBedrockEntityFramework<T>() (a legal call order, since IBedrockBuilder.Services
+        // exposes the raw IServiceCollection) ended up resolving MemoryBedrockCache, silently
+        // reopening the exact multi-pod bugs (MaxConcurrentSessions bypass, JTI-blacklist not
+        // propagating across pods) WithRedisCache exists to close.
+        //
+        // Fix: only install MemoryBedrockCache if the current IBedrockCache registration is
+        // either absent or is still AddBedrockAspNetCore()'s own NullBedrockCache placeholder
+        // default (a bare TryAddSingleton, so it's always safe to upgrade) -- anything ELSE
+        // already registered (Redis, or a caller's own custom implementation) means a real
+        // choice was already made and must not be silently overridden, regardless of whether
+        // this method happens to run before or after that choice.
+        var existingCacheDescriptor = services.LastOrDefault(d => d.ServiceType == typeof(IBedrockCache));
+        if (existingCacheDescriptor is null || existingCacheDescriptor.ImplementationType == typeof(NullBedrockCache))
+        {
+            if (existingCacheDescriptor is not null)
+                services.Remove(existingCacheDescriptor);
+            services.AddSingleton<IBedrockCache, MemoryBedrockCache>();
+        }
 
         return services;
     }

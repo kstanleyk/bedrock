@@ -47,11 +47,17 @@ public interface IAnomalyDetector
     /// <param name="fingerprint">The device fingerprint to record.</param>
     /// <param name="ipBlock">The network prefix associated with this login.</param>
     /// <param name="userAgent">The raw User-Agent string to persist with the device record.</param>
+    /// <param name="tenantId">
+    /// The user's own tenant (e.g. the authenticating <c>UserCredential.TenantId</c>), stamped
+    /// onto the new <c>KnownDevice</c> row. Without this, every recorded device was tenant-less
+    /// regardless of the ambient deployment's tenant.
+    /// </param>
     /// <param name="ct">Cancellation token.</param>
     Task RecordDeviceAsync(
         Guid userId,
         string fingerprint,
         string ipBlock,
         string userAgent,
+        string? tenantId = null,
         CancellationToken ct = default);
 }

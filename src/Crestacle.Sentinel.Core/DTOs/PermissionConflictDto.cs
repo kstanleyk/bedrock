@@ -5,4 +5,5 @@ public sealed record PermissionConflictDto(
     string   PermissionIdA,
     string   PermissionIdB,
     string   CreatedBy,
-    DateTime CreatedOn);
+    DateTime CreatedOn,
+    string?  TenantId = null);

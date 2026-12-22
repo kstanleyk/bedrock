@@ -31,6 +31,10 @@ public static class BedrockErrorCodes
     /// <summary>The session has exceeded its absolute maximum lifetime. Re-authentication required.</summary>
     public const string SessionExpired = "session_expired";
 
+    /// <summary>The session went idle (no activity heartbeat) longer than the configured
+    /// <c>SessionOptions.IdleTimeout</c>. Re-authentication required.</summary>
+    public const string SessionIdleTimeout = "session_idle_timeout";
+
     // ── MFA ──────────────────────────────────────────────────────────────────
 
     /// <summary>An MFA challenge is required to complete this operation.</summary>
@@ -52,6 +56,10 @@ public static class BedrockErrorCodes
 
     /// <summary>The password has been found in a known data breach.</summary>
     public const string PasswordBreached = "password_breached";
+
+    /// <summary>The account's password has expired (self-triggered policy or an admin-forced
+    /// expiry) and must be reset via the forgot-password flow before logging in.</summary>
+    public const string PasswordExpired = "password_expired";
 
     // ── Registration ─────────────────────────────────────────────────────────
 
@@ -76,6 +84,12 @@ public static class BedrockErrorCodes
 
     /// <summary>A concurrent update conflict was detected. Retry the operation.</summary>
     public const string ConcurrencyConflict = "concurrency_conflict";
+
+    // ── Infrastructure ────────────────────────────────────────────────────────
+
+    /// <summary>The configured distributed cache backing store (e.g. Redis) is unreachable
+    /// or a command timed out.</summary>
+    public const string CacheUnavailable = "cache_unavailable";
 
     // ── Generic ──────────────────────────────────────────────────────────────
 

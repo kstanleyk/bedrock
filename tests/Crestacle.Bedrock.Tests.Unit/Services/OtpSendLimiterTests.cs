@@ -3,7 +3,9 @@ using Crestacle.Bedrock.Core.Enumerations;
 using Crestacle.Bedrock.Core.Exceptions;
 using Crestacle.Bedrock.Core.Interfaces.Services;
 using Crestacle.Bedrock.Core.Options;
+using Crestacle.Bedrock.EntityFramework.Caching;
 using FluentAssertions;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Options;
 using Xunit;
 
@@ -114,5 +116,47 @@ public sealed class OtpSendLimiterTests
             () => limiter.GuardAsync(userId, OtpPurpose.Login));
 
         ex.RetryAfter.Should().Be(window);
+    }
+
+    [Fact]
+    public async Task GuardAsync_ManyGenuinelyConcurrentCalls_OnlyMaxSendsPerWindowSucceed()
+    {
+        // Regression: GuardAsync's read-then-write (GetAsync then SetAsync, no atomicity
+        // between them) let far more than MaxSendsPerWindow through when called concurrently --
+        // confirmed live, 19 of 20 concurrent calls succeeded against a configured limit of 3.
+        // Uses the REAL MemoryBedrockCache (backed by a real IMemoryCache with genuine mutual
+        // exclusion in TryAcquireLockAsync), not this file's own InMemoryBedrockCache test
+        // double above, whose TryAcquireLockAsync always returns true and so cannot exercise
+        // real contention.
+        using var memoryCache = new MemoryCache(new MemoryCacheOptions());
+        var cache = new MemoryBedrockCache(memoryCache);
+        const int maxSends = 3;
+        var limiter = new OtpSendLimiter(
+            cache,
+            Options.Create(new BedrockOptions
+            {
+                Jwt = { SigningKey = "test-key-that-is-long-enough-32b!" },
+                Otp = new OtpOptions { MaxSendsPerWindow = maxSends, SendWindow = TimeSpan.FromMinutes(10) }
+            }));
+        var userId = Guid.NewGuid();
+
+        var tasks = Enumerable.Range(0, 20).Select(_ => Task.Run(async () =>
+        {
+            try
+            {
+                await limiter.GuardAsync(userId, OtpPurpose.Login);
+                return true;
+            }
+            catch (BedrockRateLimitException)
+            {
+                return false;
+            }
+        }));
+
+        var results = await Task.WhenAll(tasks);
+
+        results.Count(succeeded => succeeded).Should().Be(maxSends,
+            "exactly MaxSendsPerWindow calls must succeed even when all 20 race concurrently, " +
+            "not an arbitrary larger number because the read-then-write raced");
     }
 }

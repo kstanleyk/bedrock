@@ -33,4 +33,14 @@ public interface IUserRepository
     Task AddRoleAsync(Guid userId, Guid roleId, DateTime? expiresOn = null, CancellationToken ct = default);
 
     Task RemoveRoleAsync(Guid userId, Guid roleId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Soft-deletes (stamps <c>RemovedOn</c>/<c>RemovedBy</c>) every <c>UserRole</c> row whose
+    /// <c>ExpiresOn</c> has passed but that was never otherwise removed. Not required for
+    /// correctness — <see cref="AddRoleAsync"/> and the PendingAssignment approval path already
+    /// self-heal a stale expired row for the exact pair they touch before inserting a fresh one
+    /// — this is bulk hygiene for rows nothing ever touches again, so they don't linger
+    /// indefinitely and keep holding a slot in the active-assignment unique index.
+    /// </summary>
+    Task MarkExpiredRolesBatchAsync(CancellationToken ct = default);
 }

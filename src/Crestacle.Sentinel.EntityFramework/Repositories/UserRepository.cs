@@ -43,10 +43,16 @@ internal sealed class UserRepository(
                 u.Email,
                 u.FullName,
                 u.Phone,
+                // A UserRole row can itself be global (TenantId == null) when a global/super-
+                // admin actor assigned it (AddRoleAsync stamps TenantId from the ACTOR's
+                // context, not the target user's) -- the trailing `|| ur.TenantId == null`
+                // mirrors the same fallback UserPermissionRepository.GetPermissionsForUserAsync
+                // needed for the identical reason, so an actually-active, permission-granting
+                // global assignment isn't invisible here (and in the two sibling methods below).
                 u.UserRoles
                     .Where(ur => ur.RemovedOn == null
                               && (ur.ExpiresOn == null || ur.ExpiresOn > DateTime.UtcNow)
-                              && (tenantId    == null  || ur.TenantId  == tenantId))
+                              && (tenantId    == null  || ur.TenantId  == tenantId || ur.TenantId == null))
                     .Select(ur => new RoleSummaryDto(
                         ur.Role.Id, ur.Role.Name, ur.Role.DisplayName, ur.Role.Type.ToString(), ur.ExpiresOn))))
             .ToListAsync(ct);
@@ -70,7 +76,7 @@ internal sealed class UserRepository(
                 u.UserRoles
                     .Where(ur => ur.RemovedOn == null
                               && (ur.ExpiresOn == null || ur.ExpiresOn > DateTime.UtcNow)
-                              && (tenantId    == null  || ur.TenantId  == tenantId))
+                              && (tenantId    == null  || ur.TenantId  == tenantId || ur.TenantId == null))
                     .Select(ur => new RoleSummaryDto(
                         ur.Role.Id, ur.Role.Name, ur.Role.DisplayName, ur.Role.Type.ToString(), ur.ExpiresOn))))
             .FirstOrDefaultAsync(ct);
@@ -92,17 +98,25 @@ internal sealed class UserRepository(
                 u.UserRoles
                     .Where(ur => ur.RemovedOn == null
                               && (ur.ExpiresOn == null || ur.ExpiresOn > DateTime.UtcNow)
-                              && (tenantId    == null  || ur.TenantId  == tenantId))
+                              && (tenantId    == null  || ur.TenantId  == tenantId || ur.TenantId == null))
                     .Select(ur => new RoleSummaryDto(
                         ur.Role.Id, ur.Role.Name, ur.Role.DisplayName, ur.Role.Type.ToString(), ur.ExpiresOn))))
             .FirstOrDefaultAsync(ct);
     }
 
     public async Task<string?> GetIdentityIdAsync(Guid userId, CancellationToken ct = default)
-        => await context.Users
-            .Where(u => u.Id == userId)
+    {
+        var tenantId = tenantContext.TenantId;
+
+        // Tenant-scoped like every other read in this class -- its two internal call sites
+        // (AddRoleAsync/RemoveRoleAsync) already verify ownership of userId first, so this is a
+        // no-op there, but UsersController.IsSelfAsync calls it directly on the raw route
+        // parameter before any tenant check of its own.
+        return await context.Users
+            .Where(u => u.Id == userId && (tenantId == null || u.TenantId == tenantId))
             .Select(u => u.IdentityId)
             .FirstOrDefaultAsync(ct);
+    }
 
     public async Task AddRoleAsync(
         Guid      userId,
@@ -120,22 +134,53 @@ internal sealed class UserRepository(
         // misassigned cross-tenant role resolved to no permissions either way; now that that
         // bug is fixed (global roles correctly grant permissions), an unchecked cross-tenant
         // assignment would be a real privilege-escalation path.
-        var roleExists = await context.Roles
-            .AnyAsync(r => r.Id == roleId && (tenantId == null || r.TenantId == tenantId || r.TenantId == null), ct);
-        if (!roleExists)
+        // Fetched (not AnyAsync) because the new UserRole row below must be stamped with the
+        // ROLE's own tenant, not the acting actor's -- same root-cause fix as
+        // RoleRepository.AddPermissionAsync's RolePermission stamp and
+        // PendingAssignmentRepository.CreateAsync's PendingAssignment stamp. Without this, a
+        // GLOBAL actor (tenantId == null) assigning a TENANT-A-OWNED role stamps
+        // UserRole.TenantId as null (the actor's own tenant) instead of "tenant-a", and the
+        // cache invalidation below -- which must target whatever tenant key the granted user's
+        // own subsequent requests resolve to -- invalidates the wrong (null) key, leaving the
+        // newly granted permission invisible to that user until the cache naturally expires.
+        var role = await context.Roles
+            .FirstOrDefaultAsync(r => r.Id == roleId && (tenantId == null || r.TenantId == tenantId || r.TenantId == null), ct);
+        if (role is null)
             throw new SentinelNotFoundException($"Role {roleId} not found.");
 
-        // Active = not removed and not expired.
-        var activeExists = await context.UserRoles
-            .AnyAsync(ur => ur.UserId    == userId
-                         && ur.RoleId    == roleId
-                         && ur.RemovedOn == null
-                         && (ur.ExpiresOn == null || ur.ExpiresOn > DateTime.UtcNow), ct);
+        // Ownership check on the TARGET USER too, not just the role: without this, a tenant-A
+        // actor holding only User.Update could attach a GLOBAL role (which legitimately passes
+        // the role check above -- global roles are usable by any tenant) to an arbitrary
+        // tenant-B user by guessing/enumerating their userId, since nothing here ever confirmed
+        // the user itself belongs to the acting tenant. GetByIdAsync/GetAllWithRolesAsync already
+        // scope user visibility this way; this mutation path must match.
+        var userExists = await context.Users
+            .AnyAsync(u => u.Id == userId && (tenantId == null || u.TenantId == tenantId), ct);
+        if (!userExists)
+            throw new SentinelNotFoundException($"User {userId} not found.");
 
-        if (activeExists)
+        // Not-removed rows for this (user, role) pair. Fetched (not AnyAsync) rather than a
+        // single boolean check because an expired-but-never-removed row (ExpiresOn in the past,
+        // RemovedOn still null -- nothing sweeps UserRole the way MarkExpiredBatchAsync sweeps
+        // PendingAssignment) must be soft-deleted here before the fresh row below can be
+        // inserted, or it collides with the ix_user_roles_active_* unique indexes even though
+        // application logic has always treated it as inactive.
+        var now = DateTime.UtcNow;
+        var existingRows = await context.UserRoles
+            .Where(ur => ur.UserId == userId && ur.RoleId == roleId && ur.RemovedOn == null)
+            .ToListAsync(ct);
+        var activeRow = existingRows.FirstOrDefault(ur => ur.ExpiresOn == null || ur.ExpiresOn > now);
+
+        if (activeRow is not null)
         {
             logger.LogDebug("Role {RoleId} already active for user {UserId} — skipping assignment.", roleId, userId);
             return;
+        }
+
+        foreach (var stale in existingRows)
+        {
+            stale.RemovedOn = now;
+            stale.RemovedBy = "system:expiry";
         }
 
         var identityId = await GetIdentityIdAsync(userId, ct);
@@ -145,39 +190,71 @@ internal sealed class UserRepository(
             Id        = Guid.NewGuid(),
             UserId    = userId,
             RoleId    = roleId,
-            CreatedOn = DateTime.UtcNow,
+            CreatedOn = now,
             ExpiresOn = expiresOn,
-            TenantId  = tenantId,
+            TenantId  = role.TenantId,
         });
 
+        // Stamped from role.TenantId (the GRANT's own tenant), not the acting actor's ambient
+        // tenant -- same root-cause fix as the UserRole stamp two lines above. Without this, a
+        // global actor (tenantId == null) granting a tenant-A-owned role produces a null-tenant
+        // AuditEntry, which AuditRepository.GetAsync's own `a.TenantId == tenantId || a.TenantId
+        // == null` fallback then shows to EVERY tenant's audit view, not just tenant-A's --
+        // leaking this grant's actor/IP/user-agent across tenant boundaries.
         context.AuditLog.Add(AuditEntry.Create(
             AuditAction.RoleAssigned,
             $"{userId}/{roleId}",
             actor.IdentityId,
             actor.IpAddress,
             actor.UserAgent,
-            tenantId));
+            role.TenantId));
 
-        await context.SaveChangesAsync(ct);
+        try
+        {
+            await context.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException ex)
+        {
+            // The ix_user_roles_active_* partial unique indexes are the only uniqueness
+            // constraint this insert can violate -- a concurrent AddRoleAsync/ApproveAsync call
+            // for the identical (user, role[, tenant]) pair committed first. That grant is
+            // exactly what this call wanted to produce, so treat it as the same idempotent
+            // "already active" outcome AddRoleAsync already returns for the non-concurrent case,
+            // rather than surfacing a 500 for what is, from the caller's perspective, a success.
+            logger.LogDebug(ex,
+                "Role {RoleId} for user {UserId} was concurrently assigned by another request — skipping.",
+                roleId, userId);
+            return;
+        }
 
         logger.LogInformation("Role {RoleId} assigned to user {UserId} (expiresOn={ExpiresOn}).", roleId, userId, expiresOn);
 
+        // Invalidate under the GRANT's own tenant (role.TenantId, matching the UserRole stamp
+        // above), not the acting actor's ambient tenant -- the target user's own subsequent
+        // requests resolve their permission cache key under their own tenant context, which this
+        // must match or the newly granted permission stays invisible to them until the cache
+        // naturally expires.
         if (identityId is not null)
-            await cache.InvalidateUserAsync(identityId, ct);
+            await cache.InvalidateUserAsync(identityId, role.TenantId, ct);
 
         await eventPublisher.PublishAsync(
-            new RoleAssignedEvent(userId, identityId, roleId, tenantId, expiresOn, DateTime.UtcNow), ct);
+            new RoleAssignedEvent(userId, identityId, roleId, role.TenantId, expiresOn, DateTime.UtcNow), ct);
     }
 
     public async Task RemoveRoleAsync(Guid userId, Guid roleId, CancellationToken ct = default)
     {
         var tenantId = tenantContext.TenantId;
 
+        // Same `|| ur.TenantId == null` fallback as GetAllWithRolesAsync/GetByIdAsync/
+        // GetByIdentityIdAsync -- without it, a tenant admin could SEE a globally-granted role
+        // (via those now-fixed display methods) but never actually remove it: this lookup would
+        // find nothing, silently return, and the controller would still report 200 OK, falsely
+        // implying the revocation succeeded.
         var entry = await context.UserRoles
             .FirstOrDefaultAsync(ur => ur.UserId    == userId
                                     && ur.RoleId    == roleId
                                     && ur.RemovedOn == null
-                                    && (tenantId    == null || ur.TenantId == tenantId), ct);
+                                    && (tenantId    == null || ur.TenantId == tenantId || ur.TenantId == null), ct);
 
         if (entry is null)
         {
@@ -191,22 +268,87 @@ internal sealed class UserRepository(
         entry.RemovedOn = DateTime.UtcNow;
         entry.RemovedBy = actor.IdentityId ?? "system";
 
+        // Stamped from entry.TenantId (the REMOVED ROW's own tenant), not the acting actor's
+        // ambient tenant -- same reasoning as the cache invalidation just below.
         context.AuditLog.Add(AuditEntry.Create(
             AuditAction.RoleRemoved,
             $"{userId}/{roleId}",
             actor.IdentityId,
             actor.IpAddress,
             actor.UserAgent,
-            tenantId));
+            entry.TenantId));
 
         await context.SaveChangesAsync(ct);
 
         logger.LogInformation("Role {RoleId} removed from user {UserId}.", roleId, userId);
 
+        // Invalidate under the REMOVED ROW's own tenant (entry.TenantId), not the acting actor's
+        // ambient tenant -- without this, a global actor (tenantId == null) revoking a
+        // tenant-A-scoped role invalidates the (identity, null) cache key while the revoked
+        // user's own requests resolve and cache permissions under (identity, "tenant-a"),
+        // leaving the just-revoked permission active from cache for up to PermissionCacheTtl.
         if (identityId is not null)
-            await cache.InvalidateUserAsync(identityId, ct);
+            await cache.InvalidateUserAsync(identityId, entry.TenantId, ct);
 
         await eventPublisher.PublishAsync(
-            new RoleRemovedEvent(userId, identityId, roleId, tenantId, DateTime.UtcNow), ct);
+            new RoleRemovedEvent(userId, identityId, roleId, entry.TenantId, DateTime.UtcNow), ct);
+    }
+
+    public async Task MarkExpiredRolesBatchAsync(CancellationToken ct = default)
+    {
+        var now = DateTime.UtcNow;
+
+        // Fetched before the bulk update (ExecuteUpdateAsync doesn't materialize rows) so each
+        // can get its own audit entry -- this is the identical end-state RemoveRoleAsync
+        // produces (a time-bound grant losing effect), which already audits it; a grant lapsing
+        // via this sweep is just as real a privilege change and must not be the one path that
+        // leaves no trace in GET /api/auth/audit.
+        // IdentityId joined in here too -- without it, this sweep was the only permission-
+        // revoking mutation in the whole repository layer that never called
+        // cache.InvalidateUserAsync (every sibling does: AddRoleAsync/RemoveRoleAsync just
+        // above, RoleRepository.AddPermissionAsync/RemovePermissionAsync,
+        // PendingAssignmentRepository.ApproveAsync), leaving a naturally-expired role's stale
+        // permission set cached until PermissionCacheTtl elapses -- or, for a distributed cache
+        // that relies on active invalidation rather than a TTL, until some unrelated mutation
+        // happens to touch the same (identity, tenant) key.
+        var toExpire = await context.UserRoles
+            .Where(ur => ur.RemovedOn == null && ur.ExpiresOn != null && ur.ExpiresOn <= now)
+            .Join(context.Users, ur => ur.UserId, u => u.Id,
+                (ur, u) => new { ur.UserId, ur.RoleId, ur.TenantId, u.IdentityId })
+            .ToListAsync(ct);
+
+        if (toExpire.Count == 0)
+        {
+            logger.LogDebug("Role expiry sweep: no user roles to expire.");
+            return;
+        }
+
+        var count = await context.UserRoles
+            .Where(ur => ur.RemovedOn == null && ur.ExpiresOn != null && ur.ExpiresOn <= now)
+            .ExecuteUpdateAsync(
+                s => s.SetProperty(ur => ur.RemovedOn, now)
+                      .SetProperty(ur => ur.RemovedBy, "system:expiry"), ct);
+
+        foreach (var ur in toExpire)
+        {
+            context.AuditLog.Add(AuditEntry.Create(
+                AuditAction.RoleExpired,
+                $"{ur.UserId}/{ur.RoleId}",
+                "system",
+                null,
+                null,
+                ur.TenantId));
+        }
+
+        await context.SaveChangesAsync(ct);
+
+        foreach (var (identityId, tenantId) in toExpire
+            .Select(ur => (ur.IdentityId, ur.TenantId))
+            .Distinct())
+        {
+            await cache.InvalidateUserAsync(identityId, tenantId, ct);
+        }
+
+        logger.LogInformation("Role expiry sweep: marked {Count} user role(s) as expired.", count);
     }
 }

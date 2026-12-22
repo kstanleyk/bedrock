@@ -28,5 +28,6 @@
     <Project Path="tests/Crestacle.Bedrock.Tests.Integration/Crestacle.Bedrock.Tests.Integration.csproj" />
     <Project Path="tests/Crestacle.Sentinel.Tests/Crestacle.Sentinel.Tests.csproj" />
     <Project Path="tests/Crestacle.Bedrock.Sentinel.Tests/Crestacle.Bedrock.Sentinel.Tests.csproj" />
+    <Project Path="tests/Crestacle.Bedrock.Redis.Tests/Crestacle.Bedrock.Redis.Tests.csproj" />
   </Folder>
 </Solution>

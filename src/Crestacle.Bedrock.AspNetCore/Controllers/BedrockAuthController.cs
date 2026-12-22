@@ -1,6 +1,8 @@
+using System.Security.Claims;
 using Crestacle.Bedrock.AspNetCore.Authorization;
 using Crestacle.Bedrock.AspNetCore.Middleware;
 using Crestacle.Bedrock.AspNetCore.Models;
+using Crestacle.Bedrock.Core;
 using Crestacle.Bedrock.Core.DTOs;
 using Crestacle.Bedrock.Core.Exceptions;
 using Crestacle.Bedrock.Core.Interfaces.Repositories;
@@ -17,6 +19,13 @@ namespace Crestacle.Bedrock.AspNetCore.Controllers;
 [Route("auth")]
 public sealed class BedrockAuthController : ControllerBase
 {
+    /// <summary>
+    /// Ceiling on the <c>Retry-After</c> header for a lockout response, matching
+    /// <c>BedrockExceptionMiddleware</c>'s own cap -- an admin lock's 100-year-out sentinel would
+    /// otherwise surface as a ~3-billion-second value, distinguishable from a normal timed lockout.
+    /// </summary>
+    private const int MaxRetryAfterSeconds = 86_400;
+
     private readonly ICredentialService _credentials;
     private readonly IRefreshTokenService _refreshTokens;
     private readonly ICredentialRepository _credentialRepo;
@@ -25,6 +34,7 @@ public sealed class BedrockAuthController : ControllerBase
     private readonly ITokenService _tokenService;
     private readonly BedrockOptions _options;
     private readonly IBedrockRealmProvider _realmProvider;
+    private readonly IBedrockCache _cache;
 
     public BedrockAuthController(
         ICredentialService credentials,
@@ -34,7 +44,8 @@ public sealed class BedrockAuthController : ControllerBase
         IInvitationService invitations,
         ITokenService tokenService,
         IOptions<BedrockOptions> options,
-        IBedrockRealmProvider realmProvider)
+        IBedrockRealmProvider realmProvider,
+        IBedrockCache cache)
     {
         _credentials = credentials;
         _refreshTokens = refreshTokens;
@@ -44,6 +55,7 @@ public sealed class BedrockAuthController : ControllerBase
         _tokenService = tokenService;
         _options = options.Value;
         _realmProvider = realmProvider;
+        _cache = cache;
     }
 
     /// <summary>
@@ -106,8 +118,15 @@ public sealed class BedrockAuthController : ControllerBase
         if (result.IsLockedOut)
         {
             Response.Headers["Retry-After"] =
-                Math.Max(0, (int)(result.LockoutEnd!.Value - DateTime.UtcNow).TotalSeconds).ToString();
+                Math.Clamp((int)(result.LockoutEnd!.Value - DateTime.UtcNow).TotalSeconds, 0, MaxRetryAfterSeconds).ToString();
             return StatusCode(423, BedrockResponse<LoginResponse>.Fail("Account is locked."));
+        }
+
+        if (result.IsPasswordExpired)
+        {
+            return StatusCode(403, BedrockResponse<LoginResponse>.Fail(
+                BedrockErrorCodes.PasswordExpired,
+                "Your password has expired and must be reset before you can log in."));
         }
 
         if (!result.Succeeded)
@@ -239,6 +258,39 @@ public sealed class BedrockAuthController : ControllerBase
         return Ok(BedrockResponse.Ok());
     }
 
+    /// <summary>
+    /// Records a genuine user-activity signal for the caller's session, extending its idle-
+    /// timeout window by <c>SessionOptions.IdleTimeout</c>. The frontend should call this only
+    /// in response to real user interaction (mouse/keyboard/touch), debounced to at most once
+    /// every minute or so — never on a fixed interval, and never from request/response
+    /// middleware that would also fire for background polling (that would defeat idle-timeout
+    /// entirely; see <see cref="Refresh"/>'s own idle check for the same reasoning). Requires a
+    /// valid, non-idle-expired access token, same as any other authenticated endpoint — this
+    /// cannot resurrect a session that has already been rejected for having gone idle; it only
+    /// prevents that from happening in the first place. No-ops with 200 when idle-timeout isn't
+    /// configured, so callers never need to know server-side whether the feature is enabled.
+    /// </summary>
+    [HttpPost("heartbeat")]
+    [Authorize(Policy = BedrockPolicyNames.Default)]
+    public async Task<ActionResult<BedrockResponse>> Heartbeat(CancellationToken ct)
+    {
+        if (_options.Session.IdleTimeout.HasValue)
+        {
+            var sid = User.FindFirstValue("sid");
+            if (!string.IsNullOrEmpty(sid))
+            {
+                await _cache.SetAsync(
+                    "Bedrock:idle:" + sid, "1", _options.Session.IdleTimeout.Value, ct);
+            }
+            // A missing `sid` (pre-upgrade token, External-IDP mode) is not an error here —
+            // OnTokenValidated already fails such requests closed before they reach this action
+            // whenever idle-timeout is configured, so this branch is unreachable in practice;
+            // left as a no-op rather than throwing, to stay inert if that enforcement is ever
+            // bypassed or reordered.
+        }
+        return Ok(BedrockResponse.Ok());
+    }
+
     [HttpPost("confirm-email-change")]
     [AllowAnonymous]
     public async Task<ActionResult<BedrockResponse>> ConfirmEmailChange(
@@ -335,7 +387,7 @@ public sealed class BedrockAuthController : ControllerBase
         if (result.IsLockedOut)
         {
             Response.Headers["Retry-After"] =
-                Math.Max(0, (int)(result.LockoutEnd!.Value - DateTime.UtcNow).TotalSeconds).ToString();
+                Math.Clamp((int)(result.LockoutEnd!.Value - DateTime.UtcNow).TotalSeconds, 0, MaxRetryAfterSeconds).ToString();
             return StatusCode(423, BedrockResponse<LoginResponse>.Fail("Account is locked."));
         }
 
