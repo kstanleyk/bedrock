@@ -13,5 +13,8 @@ public enum OtpPurpose
     EmailVerification,
 
     /// <summary>Code used for step-up re-authentication.</summary>
-    StepUp
+    StepUp,
+
+    /// <summary>Code used to confirm a phone number, typically at registration.</summary>
+    PhoneVerification
 }

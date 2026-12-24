@@ -36,6 +36,16 @@ public sealed class UserCredential
     /// <summary>True once the email verification token is consumed.</summary>
     public bool EmailConfirmed { get; private set; }
 
+    /// <summary>
+    /// E.164 phone number; max 32 chars; optional — not every consuming application collects
+    /// one at registration, and unlike <see cref="Email"/> this is never a login identifier, so
+    /// it carries no uniqueness constraint of its own.
+    /// </summary>
+    public string? PhoneNumber { get; private set; }
+
+    /// <summary>True once the phone-verification OTP (<see cref="Enumerations.OtpPurpose.PhoneVerification"/>) is consumed.</summary>
+    public bool PhoneConfirmed { get; private set; }
+
     /// <summary>Lifecycle status of this credential.</summary>
     public AccountStatus Status { get; private set; }
 
@@ -107,7 +117,8 @@ public sealed class UserCredential
         Guid userId,
         string email,
         string passwordHash,
-        string? tenantId = null)
+        string? tenantId = null,
+        string? phoneNumber = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(email);
         ArgumentException.ThrowIfNullOrWhiteSpace(passwordHash);
@@ -120,6 +131,7 @@ public sealed class UserCredential
             Email = email,
             NormalizedEmail = email.ToUpperInvariant(),
             PasswordHash = passwordHash,
+            PhoneNumber = phoneNumber,
             Status = AccountStatus.PendingVerification,
             TenantId = tenantId,
             CreatedAt = now,
@@ -136,6 +148,20 @@ public sealed class UserCredential
     {
         EmailConfirmed = true;
         Status = AccountStatus.Active;
+        UpdatedAt = DateTime.UtcNow;
+    }
+
+    /// <summary>
+    /// Marks the phone number as confirmed. Deliberately does not touch <see cref="Status"/> —
+    /// unlike <see cref="ConfirmEmail"/>, phone verification is not this library's primary
+    /// activation gate (nothing in <c>LoginFirstFactorAsync</c> et al. checks
+    /// <see cref="AccountStatus.PendingVerification"/>; only <see cref="IsSuspended"/> ever
+    /// blocks login), so a consumer that verifies phone instead of email must not have this
+    /// silently flip the account to <see cref="AccountStatus.Active"/> on its behalf.
+    /// </summary>
+    public void ConfirmPhone()
+    {
+        PhoneConfirmed = true;
         UpdatedAt = DateTime.UtcNow;
     }
 

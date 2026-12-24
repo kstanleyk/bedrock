@@ -118,6 +118,60 @@ internal sealed class UserRepository(
             .FirstOrDefaultAsync(ct);
     }
 
+    public async Task<Guid> CreateAsync(
+        string identityId, string email, string? fullName = null, string? phone = null, string? tenantId = null,
+        CancellationToken ct = default)
+    {
+        // IdentityId is globally unique by design (User's own doc comment) -- not tenant-scoped
+        // like most other lookups in this class, since the row being checked for is the one
+        // this very call would otherwise duplicate.
+        var existingId = await context.Users
+            .Where(u => u.IdentityId == identityId)
+            .Select(u => (Guid?)u.Id)
+            .FirstOrDefaultAsync(ct);
+        if (existingId is { } existing)
+        {
+            logger.LogDebug("User already provisioned for identity {IdentityId} — skipping creation.", identityId);
+            return existing;
+        }
+
+        var user = User.Create(identityId, email, fullName, phone, tenantId);
+        context.Users.Add(user);
+
+        context.AuditLog.Add(AuditEntry.Create(
+            AuditAction.UserCreated,
+            user.Id.ToString(),
+            actor.IdentityId,
+            actor.IpAddress,
+            actor.UserAgent,
+            tenantId));
+
+        try
+        {
+            await context.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException ex)
+        {
+            // The unique indexes on IdentityId/Email are the only constraints this insert can
+            // violate -- a concurrent CreateAsync call for the identical identity committed
+            // first. Same idempotent-collapse shape AddRoleAsync's own DbUpdateException catch
+            // already uses: that row is exactly what this call wanted to produce, so return its
+            // id rather than surfacing a 500 for what is, from the caller's perspective, success.
+            logger.LogDebug(ex, "User for identity {IdentityId} was concurrently created by another request.", identityId);
+            var racedId = await context.Users
+                .Where(u => u.IdentityId == identityId)
+                .Select(u => u.Id)
+                .FirstAsync(ct);
+            return racedId;
+        }
+
+        logger.LogInformation("User {UserId} provisioned for identity {IdentityId}.", user.Id, identityId);
+
+        await eventPublisher.PublishAsync(new UserCreatedEvent(user.Id, identityId, tenantId, user.CreatedOn), ct);
+
+        return user.Id;
+    }
+
     public async Task AddRoleAsync(
         Guid      userId,
         Guid      roleId,

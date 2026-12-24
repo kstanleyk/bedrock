@@ -8,6 +8,7 @@ public enum AuditEventType
     AccountLocked,
     AccountUnlocked,
     EmailVerified,
+    PhoneVerified,
     PasswordChanged,
     PasswordReset,
     PasswordResetRequested,

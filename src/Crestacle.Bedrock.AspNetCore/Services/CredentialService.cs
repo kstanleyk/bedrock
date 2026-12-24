@@ -111,7 +111,7 @@ internal sealed partial class CredentialService : ICredentialService
     // -------------------------------------------------------------------------
 
     public async Task RegisterAsync(
-        Guid userId, string email, string password, string? tenantId = null,
+        Guid userId, string email, string password, string? tenantId = null, string? phoneNumber = null,
         bool sendVerificationEmail = true, CancellationToken ct = default)
     {
         // Default to the ambient tenant context when the caller doesn't explicitly supply one
@@ -131,7 +131,7 @@ internal sealed partial class CredentialService : ICredentialService
             throw new BedrockValidationException("Email address is already registered.");
 
         var hash = _hasher.Hash(password);
-        var credential = UserCredential.Create(userId, email, hash, tenantId);
+        var credential = UserCredential.Create(userId, email, hash, tenantId, phoneNumber);
         await _credentialRepo.AddAsync(credential, ct);
 
         await _historyRepo.AddAsync(PasswordHistory.Create(userId, hash, tenantId), ct);
@@ -150,6 +150,20 @@ internal sealed partial class CredentialService : ICredentialService
                     DateTime.UtcNow.Add(_options.TokenExpiry.EmailVerificationToken), tenantId), ct);
         }
 
+        // Phone verification mirrors the email token above but reuses the generic OTP
+        // infrastructure (OtpCode/IOtpService) the MFA login challenge already relies on,
+        // rather than a second bespoke token entity -- a short numeric code is what an SMS
+        // actually wants, not a long opaque token meant for a clickable link.
+        string? rawPhoneCode = null;
+        if (phoneNumber is not null)
+        {
+            rawPhoneCode = _otpService.GenerateCode();
+            var codeHash = _otpService.HashCode(rawPhoneCode);
+            await _otpCodeRepo.AddAsync(
+                OtpCode.Create(userId, OtpPurpose.PhoneVerification, codeHash,
+                    DateTime.UtcNow.Add(_options.TokenExpiry.OtpCode), tenantId), ct);
+        }
+
         // ExistsByEmailAsync above is a read-then-write check and cannot, on its own, stop two
         // concurrent registrations for differently-cased variants of the same address from both
         // passing it before either commits -- uq_user_credentials_normalized_email_*'s partial
@@ -166,6 +180,12 @@ internal sealed partial class CredentialService : ICredentialService
         {
             await _emailSender.SendEmailVerificationAsync(email, BuildVerificationUrl(rawToken), ct);
             await _eventPublisher.PublishAsync(new EmailVerificationRequestedEvent(userId, email, DateTime.UtcNow), ct);
+        }
+
+        if (rawPhoneCode is not null)
+        {
+            await _smsSender.SendOtpAsync(phoneNumber!, rawPhoneCode, ct);
+            await _eventPublisher.PublishAsync(new PhoneVerificationRequestedEvent(userId, phoneNumber!, DateTime.UtcNow), ct);
         }
     }
 
@@ -206,6 +226,46 @@ internal sealed partial class CredentialService : ICredentialService
 
         LogEmailVerified(_logger, credential.UserId, credential.TenantId);
         await _eventPublisher.PublishAsync(new EmailVerifiedEvent(credential.UserId, DateTime.UtcNow), ct);
+    }
+
+    public async Task<Guid> VerifyPhoneAsync(string email, string code, CancellationToken ct = default)
+    {
+        var credential = await _credentialRepo.GetByEmailAsync(email, ct)
+            ?? throw new BedrockValidationException("The verification code is invalid or has expired.");
+
+        if (credential.PhoneNumber is null)
+            throw new BedrockValidationException("No phone number is on file for this account.");
+
+        var otp = await _otpCodeRepo.GetActiveByUserAndPurposeAsync(credential.UserId, OtpPurpose.PhoneVerification, ct);
+        if (otp is null || !otp.IsActive || !_otpService.VerifyCode(code, otp.CodeHash))
+            throw new BedrockValidationException("The verification code is invalid or has expired.");
+
+        otp.MarkUsed();
+        credential.ConfirmPhone();
+
+        await _otpCodeRepo.UpdateAsync(otp, ct);
+        await _credentialRepo.UpdateAsync(credential, ct);
+        await _auditRepo.AddAsync(
+            AuditEntry.Create(AuditEventType.PhoneVerified, "unknown", "unknown",
+                credential.UserId, tenantId: credential.TenantId), ct);
+
+        try
+        {
+            await _unitOfWork.SaveChangesAsync(ct);
+        }
+        catch (BedrockConcurrencyException)
+        {
+            // Same TOCTOU shape ConfirmEmailAsync's own RowVersion check guards against --
+            // two parallel requests presenting the same code can both load it and both pass
+            // IsActive before either save commits; the loser's save fails here instead of
+            // silently consuming the code twice.
+            throw new BedrockValidationException("The verification code is invalid or has expired.");
+        }
+
+        LogPhoneVerified(_logger, credential.UserId, credential.TenantId);
+        await _eventPublisher.PublishAsync(new PhoneVerifiedEvent(credential.UserId, DateTime.UtcNow), ct);
+
+        return credential.UserId;
     }
 
     public async Task ResendConfirmationAsync(string email, CancellationToken ct = default)
@@ -580,7 +640,10 @@ internal sealed partial class CredentialService : ICredentialService
                 if (method == MfaMethod.EmailOtp)
                     await _emailSender.SendMfaOtpAsync(credential.Email, rawCode, ct);
                 else
-                    await _smsSender.SendOtpAsync(credential.Email, rawCode, ct);
+                    // credential.PhoneNumber is guaranteed non-null here -- SetupOtpAsync is the
+                    // only place MfaMethod is ever set to SmsOtp, and it refuses to do so without
+                    // a phone number on file.
+                    await _smsSender.SendOtpAsync(credential.PhoneNumber!, rawCode, ct);
             }
 
             var challengeExpiry = DateTime.UtcNow.Add(_options.TokenExpiry.MfaChallenge);
@@ -863,6 +926,14 @@ internal sealed partial class CredentialService : ICredentialService
         if (credential.IsSuspended)
             throw BedrockAccountLockedException.ForSuspendedAccount();
 
+        // SmsOtp has nowhere to deliver to without a phone number on file -- enforced here,
+        // at the one place MfaMethod is ever set to SmsOtp, so every call site that later sends
+        // an SMS OTP (LoginFirstFactorAsync, VerifyMagicLinkAsync) can rely on
+        // credential.PhoneNumber being non-null whenever MfaMethod == SmsOtp, rather than each
+        // needing its own fallback for a state that should never exist.
+        if (method == MfaMethod.SmsOtp && credential.PhoneNumber is null)
+            throw new BedrockValidationException("SMS OTP requires a phone number on file for this account.");
+
         credential.EnableMfa(method);
         await _credentialRepo.UpdateAsync(credential, ct);
 
@@ -1142,7 +1213,10 @@ internal sealed partial class CredentialService : ICredentialService
                 if (method == MfaMethod.EmailOtp)
                     await _emailSender.SendMfaOtpAsync(credential.Email, rawCode, ct);
                 else
-                    await _smsSender.SendOtpAsync(credential.Email, rawCode, ct);
+                    // credential.PhoneNumber is guaranteed non-null here -- SetupOtpAsync is the
+                    // only place MfaMethod is ever set to SmsOtp, and it refuses to do so without
+                    // a phone number on file.
+                    await _smsSender.SendOtpAsync(credential.PhoneNumber!, rawCode, ct);
             }
 
             var challengeExpiry = DateTime.UtcNow.Add(_options.TokenExpiry.MfaChallenge);
@@ -1252,6 +1326,9 @@ internal sealed partial class CredentialService : ICredentialService
 
     [LoggerMessage(1007, LogLevel.Information, "Email verified: userId={UserId} tenant={TenantId}")]
     private static partial void LogEmailVerified(ILogger logger, Guid userId, string? tenantId);
+
+    [LoggerMessage(1014, LogLevel.Information, "Phone verified: userId={UserId} tenant={TenantId}")]
+    private static partial void LogPhoneVerified(ILogger logger, Guid userId, string? tenantId);
 
     [LoggerMessage(1008, LogLevel.Information, "Password reset completed: userId={UserId} tenant={TenantId}")]
     private static partial void LogPasswordResetCompleted(ILogger logger, Guid userId, string? tenantId);

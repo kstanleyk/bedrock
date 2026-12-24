@@ -12,4 +12,5 @@ public enum AuditAction
     RoleExpired             = 8,
     PermissionConflictAdded   = 9,
     PermissionConflictRemoved = 10,
+    UserCreated               = 11,
 }

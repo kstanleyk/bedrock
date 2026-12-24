@@ -1,6 +1,7 @@
 using Crestacle.Bedrock.Core.DTOs;
 using Crestacle.Bedrock.Core.Enumerations;
 using Crestacle.Bedrock.Core.Exceptions;
+using Crestacle.Bedrock.Core.Interfaces;
 
 namespace Crestacle.Bedrock.Core.Interfaces.Services;
 
@@ -25,6 +26,12 @@ public interface ICredentialService
     /// acceptance, where the new user's tenant is the invitation's own stamped tenant, not
     /// whatever the unauthenticated acceptor's request happens to resolve to).
     /// </param>
+    /// <param name="phoneNumber">
+    /// Optional E.164 phone number. When supplied, a <see cref="OtpPurpose.PhoneVerification"/>
+    /// OTP is generated and sent via <see cref="ISmsSender"/> in the same call, mirroring the
+    /// email-verification token issued below — verify it with <see cref="VerifyPhoneAsync"/>.
+    /// When <see langword="null"/> (the default), no phone is stored and no OTP is sent.
+    /// </param>
     /// <param name="sendVerificationEmail">
     /// When <see langword="false"/>, skips creating an <c>EmailVerificationToken</c> and sending
     /// the verification email entirely — for callers (e.g. invitation acceptance) that will
@@ -34,7 +41,7 @@ public interface ICredentialService
     /// <param name="ct">Cancellation token.</param>
     /// <exception cref="BedrockValidationException">Thrown when the email is already registered or the password fails complexity validation.</exception>
     Task RegisterAsync(
-        Guid userId, string email, string password, string? tenantId = null,
+        Guid userId, string email, string password, string? tenantId = null, string? phoneNumber = null,
         bool sendVerificationEmail = true, CancellationToken ct = default);
 
     /// <summary>Activates an email address using the verification token sent during registration.</summary>
@@ -42,6 +49,19 @@ public interface ICredentialService
     /// <param name="ct">Cancellation token.</param>
     /// <exception cref="BedrockValidationException">Thrown when the token is invalid, already used, or expired.</exception>
     Task ConfirmEmailAsync(string rawToken, CancellationToken ct = default);
+
+    /// <summary>
+    /// Confirms a phone number using the OTP code sent during registration. Deliberately keyed
+    /// by <paramref name="email"/> rather than a raw user id — the caller (a not-yet-authenticated
+    /// registrant) never learns Bedrock's internal user id, since <c>Register</c> returns no
+    /// body; email is already this library's own unique registration key.
+    /// </summary>
+    /// <param name="email">The email address the account was registered with.</param>
+    /// <param name="code">The plaintext OTP code delivered by SMS.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The verified account's user id, so the caller can proceed (e.g. provisioning an authorization-side user record) without a second lookup.</returns>
+    /// <exception cref="BedrockValidationException">Thrown when the email is unknown, no phone number is on file, or the code is invalid/expired.</exception>
+    Task<Guid> VerifyPhoneAsync(string email, string code, CancellationToken ct = default);
 
     /// <summary>Re-sends the email verification message for an unconfirmed account.</summary>
     /// <param name="email">The email address of the unconfirmed account.</param>

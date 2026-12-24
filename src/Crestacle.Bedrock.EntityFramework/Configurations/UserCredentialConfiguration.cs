@@ -18,6 +18,8 @@ internal sealed class UserCredentialConfiguration : IEntityTypeConfiguration<Use
         builder.Property(e => e.NormalizedEmail).HasColumnName("normalized_email").HasMaxLength(256).IsRequired();
         builder.Property(e => e.PasswordHash).HasColumnName("password_hash").HasMaxLength(512).IsRequired();
         builder.Property(e => e.EmailConfirmed).HasColumnName("email_confirmed").IsRequired();
+        builder.Property(e => e.PhoneNumber).HasColumnName("phone_number").HasMaxLength(32);
+        builder.Property(e => e.PhoneConfirmed).HasColumnName("phone_confirmed").IsRequired();
         builder.Property(e => e.Status)
             .HasColumnName("status")
             .HasMaxLength(32)

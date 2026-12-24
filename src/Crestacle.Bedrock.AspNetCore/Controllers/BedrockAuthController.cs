@@ -77,7 +77,7 @@ public sealed class BedrockAuthController : ControllerBase
         [FromBody] RegisterRequest request,
         CancellationToken ct)
     {
-        await _credentials.RegisterAsync(Guid.NewGuid(), request.Email, request.Password, ct: ct);
+        await _credentials.RegisterAsync(Guid.NewGuid(), request.Email, request.Password, phoneNumber: request.PhoneNumber, ct: ct);
         return Ok(BedrockResponse.Ok());
     }
 
@@ -89,6 +89,22 @@ public sealed class BedrockAuthController : ControllerBase
     {
         await _credentials.ConfirmEmailAsync(request.Token, ct);
         return Ok(BedrockResponse.Ok());
+    }
+
+    /// <summary>
+    /// Confirms the phone number supplied at registration using the OTP code sent to it.
+    /// Returns the verified account's user id (<see cref="BedrockResponse{T}"/>) since the
+    /// caller — a not-yet-authenticated registrant — has no other way to learn it; <c>Register</c>
+    /// itself returns no body.
+    /// </summary>
+    [HttpPost("verify-phone")]
+    [AllowAnonymous]
+    public async Task<ActionResult<BedrockResponse<Guid>>> VerifyPhone(
+        [FromBody] VerifyPhoneRequest request,
+        CancellationToken ct)
+    {
+        var userId = await _credentials.VerifyPhoneAsync(request.Email, request.Code, ct);
+        return Ok(BedrockResponse<Guid>.Ok(userId));
     }
 
     [HttpPost("resend-confirmation")]
