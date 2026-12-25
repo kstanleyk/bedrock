@@ -87,7 +87,7 @@ internal sealed partial class InvitationService : IInvitationService
         LogInvitationCreated(_logger, targetEmail, invitedByUserId);
     }
 
-    public async Task<TokenPair> AcceptInvitationAsync(
+    public async Task<InvitationAcceptanceResult> AcceptInvitationAsync(
         string rawToken,
         string password,
         string ipAddress,
@@ -143,8 +143,10 @@ internal sealed partial class InvitationService : IInvitationService
 
         LogInvitationAccepted(_logger, invitation.TargetEmail, newUserId);
 
-        return await _refreshTokenService.IssueAsync(
+        var tokens = await _refreshTokenService.IssueAsync(
             newUserId, invitation.TargetEmail, [], ipAddress, userAgent, userAgent, ct: ct);
+
+        return new InvitationAcceptanceResult(tokens, newUserId, invitation.TargetEmail, invitation.RoleHint, invitation.TenantId);
     }
 
     private string BuildInvitationUrl(string rawToken)

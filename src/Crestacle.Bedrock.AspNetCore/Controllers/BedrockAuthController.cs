@@ -369,15 +369,15 @@ public sealed class BedrockAuthController : ControllerBase
         var userAgent = Request.Headers.UserAgent.ToString();
         if (string.IsNullOrWhiteSpace(userAgent)) userAgent = "unknown";
 
-        var tokens = await _invitations.AcceptInvitationAsync(
+        var result = await _invitations.AcceptInvitationAsync(
             request.TokenHash, request.Password, ip, userAgent, ct);
 
-        SetRefreshCookie(tokens.RefreshToken);
+        SetRefreshCookie(result.Tokens.RefreshToken);
 
         return Ok(BedrockResponse<LoginResponse>.Ok(new LoginResponse(
-            AccessToken: tokens.AccessToken,
+            AccessToken: result.Tokens.AccessToken,
             RefreshToken: null,
-            AccessTokenExpiresAt: tokens.AccessTokenExpiresAt,
+            AccessTokenExpiresAt: result.Tokens.AccessTokenExpiresAt,
             RequiresMfa: false,
             ChallengeToken: null,
             ChallengeMethod: null,
