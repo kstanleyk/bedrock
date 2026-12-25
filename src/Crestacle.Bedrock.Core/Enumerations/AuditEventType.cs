@@ -46,5 +46,6 @@ public enum AuditEventType
     InvitationAccepted,
     ApiKeyCreated,
     ApiKeyRevoked,
-    LoginBlockedPasswordExpired
+    LoginBlockedPasswordExpired,
+    ImpersonationStarted
 }

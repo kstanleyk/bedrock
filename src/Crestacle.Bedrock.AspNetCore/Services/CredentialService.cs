@@ -45,6 +45,8 @@ internal sealed partial class CredentialService : ICredentialService
     private readonly ITenantContext _tenantContext;
     private readonly BedrockOptions _options;
     private readonly ILogger<CredentialService> _logger;
+    private readonly IBedrockTokenIssuer _tokenIssuer;
+    private readonly IBedrockClaimsEnricher _enricher;
 
     public CredentialService(
         ICredentialRepository credentialRepo,
@@ -73,6 +75,8 @@ internal sealed partial class CredentialService : ICredentialService
         OtpSendLimiter otpSendLimiter,
         IOptions<BedrockOptions> options,
         ILogger<CredentialService> logger,
+        IBedrockTokenIssuer tokenIssuer,
+        IBedrockClaimsEnricher claimsEnricher,
         ITenantContext? tenantContext = null)
     {
         _credentialRepo = credentialRepo;
@@ -104,6 +108,8 @@ internal sealed partial class CredentialService : ICredentialService
         _tenantContext = tenantContext ?? new NullTenantContext();
         _options = options.Value;
         _logger = logger;
+        _tokenIssuer = tokenIssuer;
+        _enricher = claimsEnricher;
     }
 
     // -------------------------------------------------------------------------
@@ -1303,6 +1309,46 @@ internal sealed partial class CredentialService : ICredentialService
     }
 
     // -------------------------------------------------------------------------
+    // Impersonation
+    // -------------------------------------------------------------------------
+
+    public async Task<AccessTokenDescriptor> ImpersonateAsync(
+        Guid adminUserId, Guid targetUserId, string ipAddress, string userAgent, CancellationToken ct = default)
+    {
+        var credential = await _credentialRepo.GetByUserIdAsync(targetUserId, ct)
+            ?? throw new BedrockValidationException("User not found.");
+
+        // Mints a token for the TARGET's own identity -- tenant, roles, claims all resolved
+        // against targetUserId, never adminUserId -- so the consuming application's own
+        // permission checks see exactly what the target would see. is_impersonation is the one
+        // extra marker the consuming app's own authorization layer needs to tell this token
+        // apart from a real session and enforce read-only -- Bedrock itself has no concept of
+        // read-only vs. write actions to enforce that distinction.
+        var extraClaims = await _enricher.EnrichAsync(targetUserId, ct);
+        var roles = await _enricher.GetRolesAsync(targetUserId, ct);
+        var claimsWithImpersonation = new Dictionary<string, string>(extraClaims)
+        {
+            ["impersonated_by"] = adminUserId.ToString(),
+            ["is_impersonation"] = "true",
+        };
+
+        var tokenDescriptor = await _tokenIssuer.IssueAccessTokenAsync(
+            targetUserId, credential.Email, roles, credential.TenantId, claimsWithImpersonation, ct);
+
+        // metadata carries the acting admin's id -- the same "which admin did this" convention
+        // AnonymizeAsync's own audit entry already follows, load-bearing here since every
+        // impersonation token's own claims are the TARGET's, never the admin's, so without this
+        // the audit trail would have no record of who actually initiated the session at all.
+        await _auditRepo.AddAsync(
+            AuditEntry.Create(AuditEventType.ImpersonationStarted, ipAddress, userAgent,
+                targetUserId, metadata: adminUserId.ToString(), tenantId: credential.TenantId), ct);
+        await _unitOfWork.SaveChangesAsync(ct);
+
+        LogImpersonationStarted(_logger, adminUserId, targetUserId, credential.TenantId);
+        return tokenDescriptor;
+    }
+
+    // -------------------------------------------------------------------------
     // Logging
     // -------------------------------------------------------------------------
 
@@ -1329,6 +1375,9 @@ internal sealed partial class CredentialService : ICredentialService
 
     [LoggerMessage(1014, LogLevel.Information, "Phone verified: userId={UserId} tenant={TenantId}")]
     private static partial void LogPhoneVerified(ILogger logger, Guid userId, string? tenantId);
+
+    [LoggerMessage(1015, LogLevel.Information, "Impersonation started: admin={AdminUserId} target={TargetUserId} tenant={TenantId}")]
+    private static partial void LogImpersonationStarted(ILogger logger, Guid adminUserId, Guid targetUserId, string? tenantId);
 
     [LoggerMessage(1008, LogLevel.Information, "Password reset completed: userId={UserId} tenant={TenantId}")]
     private static partial void LogPasswordResetCompleted(ILogger logger, Guid userId, string? tenantId);

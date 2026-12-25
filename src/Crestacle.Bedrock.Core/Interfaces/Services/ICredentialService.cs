@@ -273,4 +273,31 @@ public interface ICredentialService
     /// </param>
     /// <param name="ct">Cancellation token.</param>
     Task AnonymizeAsync(Guid userId, string ipAddress, string? adminId = null, CancellationToken ct = default);
+
+    // -------------------------------------------------------------------------
+    // Impersonation
+    // -------------------------------------------------------------------------
+
+    /// <summary>
+    /// Issues a short-lived access token for <paramref name="targetUserId"/>'s own identity
+    /// (tenant, roles, claims -- never the admin's) for a read-only, audited support session.
+    /// No session/challenge state is created or tracked -- this mints a token, it does not open
+    /// a "sudo shell"; there is no corresponding "end impersonation" call because there is
+    /// nothing server-side left open to close.
+    /// </summary>
+    /// <param name="adminUserId">The acting admin's own id -- recorded as the audit entry's
+    /// metadata and embedded in the issued token as the <c>impersonated_by</c> claim, mirroring
+    /// <see cref="AnonymizeAsync"/>'s own "which admin did this" convention.</param>
+    /// <param name="targetUserId">The user being impersonated.</param>
+    /// <param name="ipAddress">The acting admin's own IP, for the audit entry.</param>
+    /// <param name="userAgent">The acting admin's own user agent, for the audit entry.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>
+    /// An <see cref="AccessTokenDescriptor"/> for the target's own identity, with an additional
+    /// <c>is_impersonation=true</c> claim the consuming application's own authorization layer
+    /// can use to enforce read-only (Bedrock itself has no concept of read-only vs. write
+    /// actions to enforce that distinction).
+    /// </returns>
+    Task<AccessTokenDescriptor> ImpersonateAsync(
+        Guid adminUserId, Guid targetUserId, string ipAddress, string userAgent, CancellationToken ct = default);
 }
