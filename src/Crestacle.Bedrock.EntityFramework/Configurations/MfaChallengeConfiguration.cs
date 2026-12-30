@@ -27,6 +27,10 @@ internal sealed class MfaChallengeConfiguration : IEntityTypeConfiguration<MfaCh
         builder.Property(e => e.TenantId).HasColumnName("tenant_id").HasMaxLength(64);
         builder.Property(e => e.CreatedAt).HasColumnName("created_at").IsRequired();
 
+        builder.Property(e => e.RowVersion)
+            .HasColumnName("row_version")
+            .IsRowVersion();
+
         builder.HasIndex(e => new { e.UserId, e.UsedAt, e.ExpiresAt })
             .HasDatabaseName("ix_mfa_challenges_user_pending");
     }

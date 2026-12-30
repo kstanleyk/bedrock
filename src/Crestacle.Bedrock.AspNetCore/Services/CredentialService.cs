@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
+using Crestacle.Bedrock.Core.Defaults;
 using Crestacle.Bedrock.Core.DomainEvents;
 using Crestacle.Bedrock.Core.DTOs;
 using Crestacle.Bedrock.Core.Entities;
@@ -41,8 +42,11 @@ internal sealed partial class CredentialService : ICredentialService
     private readonly IBedrockEventPublisher _eventPublisher;
     private readonly IBedrockCache _cache;
     private readonly OtpSendLimiter _otpSendLimiter;
+    private readonly ITenantContext _tenantContext;
     private readonly BedrockOptions _options;
     private readonly ILogger<CredentialService> _logger;
+    private readonly IBedrockTokenIssuer _tokenIssuer;
+    private readonly IBedrockClaimsEnricher _enricher;
 
     public CredentialService(
         ICredentialRepository credentialRepo,
@@ -70,7 +74,10 @@ internal sealed partial class CredentialService : ICredentialService
         IBedrockCache cache,
         OtpSendLimiter otpSendLimiter,
         IOptions<BedrockOptions> options,
-        ILogger<CredentialService> logger)
+        ILogger<CredentialService> logger,
+        IBedrockTokenIssuer tokenIssuer,
+        IBedrockClaimsEnricher claimsEnricher,
+        ITenantContext? tenantContext = null)
     {
         _credentialRepo = credentialRepo;
         _emailTokenRepo = emailTokenRepo;
@@ -96,8 +103,13 @@ internal sealed partial class CredentialService : ICredentialService
         _eventPublisher = eventPublisher;
         _cache = cache;
         _otpSendLimiter = otpSendLimiter;
+        // ITenantContext is opt-in (only WithTenantContext<T>() registers it) -- same
+        // NullTenantContext fallback BedrockContext/BedrockAdminService/InvitationService use.
+        _tenantContext = tenantContext ?? new NullTenantContext();
         _options = options.Value;
         _logger = logger;
+        _tokenIssuer = tokenIssuer;
+        _enricher = claimsEnricher;
     }
 
     // -------------------------------------------------------------------------
@@ -105,9 +117,18 @@ internal sealed partial class CredentialService : ICredentialService
     // -------------------------------------------------------------------------
 
     public async Task RegisterAsync(
-        Guid userId, string email, string password, string? tenantId = null,
+        Guid userId, string email, string password, string? tenantId = null, string? phoneNumber = null,
         bool sendVerificationEmail = true, CancellationToken ct = default)
     {
+        // Default to the ambient tenant context when the caller doesn't explicitly supply one
+        // (an explicit tenantId -- e.g. InvitationService.AcceptInvitationAsync propagating the
+        // invitation's own stamped tenant -- always wins). Without this, BedrockAuthController's
+        // self-service /auth/register never threaded any tenant through at all, so every
+        // self-registered user ended up TenantId == null regardless of the deployment being
+        // genuinely multi-tenant -- invisible to tenant-scoped admin isolation and defeating the
+        // one mechanism docs/multi-tenancy.md documents as "automatic."
+        tenantId ??= _tenantContext.GetTenantId();
+
         var (passwordValid, errors) = await _validator.IsValidAsync(password, ct);
         if (!passwordValid)
             throw new BedrockValidationException(errors);
@@ -116,7 +137,7 @@ internal sealed partial class CredentialService : ICredentialService
             throw new BedrockValidationException("Email address is already registered.");
 
         var hash = _hasher.Hash(password);
-        var credential = UserCredential.Create(userId, email, hash, tenantId);
+        var credential = UserCredential.Create(userId, email, hash, tenantId, phoneNumber);
         await _credentialRepo.AddAsync(credential, ct);
 
         await _historyRepo.AddAsync(PasswordHistory.Create(userId, hash, tenantId), ct);
@@ -125,24 +146,52 @@ internal sealed partial class CredentialService : ICredentialService
         // sendVerificationEmail: false and force-confirms the email itself moments later in
         // the same operation -- a verification token/email here would be genuinely pointless
         // (dangling, never consumed) rather than just redundant.
+        string? rawToken = null;
         if (sendVerificationEmail)
         {
-            var rawToken = GenerateToken();
+            rawToken = GenerateToken();
             var tokenHash = ComputeTokenHash(rawToken);
             await _emailTokenRepo.AddAsync(
                 EmailVerificationToken.Create(userId, tokenHash,
                     DateTime.UtcNow.Add(_options.TokenExpiry.EmailVerificationToken), tenantId), ct);
+        }
 
-            await _unitOfWork.SaveChangesAsync(ct);
+        // Phone verification mirrors the email token above but reuses the generic OTP
+        // infrastructure (OtpCode/IOtpService) the MFA login challenge already relies on,
+        // rather than a second bespoke token entity -- a short numeric code is what an SMS
+        // actually wants, not a long opaque token meant for a clickable link.
+        string? rawPhoneCode = null;
+        if (phoneNumber is not null)
+        {
+            rawPhoneCode = _otpService.GenerateCode();
+            var codeHash = _otpService.HashCode(rawPhoneCode);
+            await _otpCodeRepo.AddAsync(
+                OtpCode.Create(userId, OtpPurpose.PhoneVerification, codeHash,
+                    DateTime.UtcNow.Add(_options.TokenExpiry.OtpCode), tenantId), ct);
+        }
 
-            BedrockTelemetry.Registrations.Add(1);
+        // ExistsByEmailAsync above is a read-then-write check and cannot, on its own, stop two
+        // concurrent registrations for differently-cased variants of the same address from both
+        // passing it before either commits -- uq_user_credentials_normalized_email_*'s partial
+        // unique indexes are the real backstop, enforced by the database regardless of timing.
+        // BedrockUnitOfWork.SaveChangesAsync translates the resulting DbUpdateException into the
+        // identical BedrockValidationException ExistsByEmailAsync's own up-front check throws,
+        // rather than this surfacing as an unhandled 500 for what is, to the loser of the race,
+        // indistinguishable from "someone registered this email first."
+        await _unitOfWork.SaveChangesAsync(ct);
+
+        BedrockTelemetry.Registrations.Add(1);
+
+        if (rawToken is not null)
+        {
             await _emailSender.SendEmailVerificationAsync(email, BuildVerificationUrl(rawToken), ct);
             await _eventPublisher.PublishAsync(new EmailVerificationRequestedEvent(userId, email, DateTime.UtcNow), ct);
         }
-        else
+
+        if (rawPhoneCode is not null)
         {
-            await _unitOfWork.SaveChangesAsync(ct);
-            BedrockTelemetry.Registrations.Add(1);
+            await _smsSender.SendOtpAsync(phoneNumber!, rawPhoneCode, ct);
+            await _eventPublisher.PublishAsync(new PhoneVerificationRequestedEvent(userId, phoneNumber!, DateTime.UtcNow), ct);
         }
     }
 
@@ -166,9 +215,63 @@ internal sealed partial class CredentialService : ICredentialService
             AuditEntry.Create(AuditEventType.EmailVerified, "unknown", "unknown",
                 credential.UserId, tenantId: credential.TenantId), ct);
 
-        await _unitOfWork.SaveChangesAsync(ct);
+        try
+        {
+            await _unitOfWork.SaveChangesAsync(ct);
+        }
+        catch (BedrockConcurrencyException)
+        {
+            // Two parallel requests presenting the same verification token can both load the
+            // token (separate per-request DbContexts) before either save commits, both pass
+            // the IsValid check above, and both call MarkUsed(). RowVersion makes the loser's
+            // save fail here instead of silently consuming the token twice -- surfaced
+            // identically to an already-used/expired token, since that is exactly what this is
+            // from the caller's perspective.
+            throw new BedrockValidationException("The verification link is invalid or has expired.");
+        }
+
         LogEmailVerified(_logger, credential.UserId, credential.TenantId);
         await _eventPublisher.PublishAsync(new EmailVerifiedEvent(credential.UserId, DateTime.UtcNow), ct);
+    }
+
+    public async Task<Guid> VerifyPhoneAsync(string email, string code, CancellationToken ct = default)
+    {
+        var credential = await _credentialRepo.GetByEmailAsync(email, ct)
+            ?? throw new BedrockValidationException("The verification code is invalid or has expired.");
+
+        if (credential.PhoneNumber is null)
+            throw new BedrockValidationException("No phone number is on file for this account.");
+
+        var otp = await _otpCodeRepo.GetActiveByUserAndPurposeAsync(credential.UserId, OtpPurpose.PhoneVerification, ct);
+        if (otp is null || !otp.IsActive || !_otpService.VerifyCode(code, otp.CodeHash))
+            throw new BedrockValidationException("The verification code is invalid or has expired.");
+
+        otp.MarkUsed();
+        credential.ConfirmPhone();
+
+        await _otpCodeRepo.UpdateAsync(otp, ct);
+        await _credentialRepo.UpdateAsync(credential, ct);
+        await _auditRepo.AddAsync(
+            AuditEntry.Create(AuditEventType.PhoneVerified, "unknown", "unknown",
+                credential.UserId, tenantId: credential.TenantId), ct);
+
+        try
+        {
+            await _unitOfWork.SaveChangesAsync(ct);
+        }
+        catch (BedrockConcurrencyException)
+        {
+            // Same TOCTOU shape ConfirmEmailAsync's own RowVersion check guards against --
+            // two parallel requests presenting the same code can both load it and both pass
+            // IsActive before either save commits; the loser's save fails here instead of
+            // silently consuming the code twice.
+            throw new BedrockValidationException("The verification code is invalid or has expired.");
+        }
+
+        LogPhoneVerified(_logger, credential.UserId, credential.TenantId);
+        await _eventPublisher.PublishAsync(new PhoneVerifiedEvent(credential.UserId, DateTime.UtcNow), ct);
+
+        return credential.UserId;
     }
 
     public async Task ResendConfirmationAsync(string email, CancellationToken ct = default)
@@ -199,6 +302,14 @@ internal sealed partial class CredentialService : ICredentialService
     {
         var credential = await _credentialRepo.GetByUserIdAsync(userId, ct)
             ?? throw new BedrockValidationException("User not found.");
+
+        // Matching ResetPasswordAsync's own IsSuspended gate (its structural twin) and every
+        // other auth-adjacent path -- without this, a currently-valid session on an account that
+        // just got administratively suspended or locked out could still change its own password.
+        if (credential.IsLockedOut())
+            throw new BedrockAccountLockedException(credential.LockoutEnd!.Value, credential.IsAdminLocked);
+        if (credential.IsSuspended)
+            throw BedrockAccountLockedException.ForSuspendedAccount();
 
         if (!_hasher.Verify(currentPassword, credential.PasswordHash))
             throw new BedrockValidationException("Current password is incorrect.");
@@ -232,6 +343,15 @@ internal sealed partial class CredentialService : ICredentialService
             await _historyRepo.PruneAsync(userId, _options.Password.HistoryDepth, ct);
 
         await _eventPublisher.PublishAsync(new PasswordChangedEvent(userId, DateTime.UtcNow), ct);
+    }
+
+    public async Task VerifyCurrentPasswordAsync(Guid userId, string password, CancellationToken ct = default)
+    {
+        var credential = await _credentialRepo.GetByUserIdAsync(userId, ct)
+            ?? throw new BedrockValidationException("User not found.");
+
+        if (!_hasher.Verify(password, credential.PasswordHash))
+            throw new BedrockValidationException("Current password is incorrect.");
     }
 
     public async Task RequestPasswordResetAsync(string email, CancellationToken ct = default)
@@ -284,6 +404,13 @@ internal sealed partial class CredentialService : ICredentialService
         var credential = await _credentialRepo.GetByUserIdAsync(token.UserId, ct)
             ?? throw new BedrockValidationException("The password reset link is invalid or has expired.");
 
+        // Matching every other auth path's IsSuspended gate (LoginFirstFactorAsync,
+        // VerifyMagicLinkAsync, PasskeyService, RefreshTokenService, ExternalLoginService) --
+        // without this, a password reset silently succeeded (new hash written, all sessions
+        // revoked) for an administratively-suspended account.
+        if (credential.IsSuspended)
+            throw new BedrockValidationException("The password reset link is invalid or has expired.");
+
         var (passwordValid, errors) = await _validator.IsValidAsync(newPassword, ct);
         if (!passwordValid)
             throw new BedrockValidationException(errors);
@@ -302,7 +429,23 @@ internal sealed partial class CredentialService : ICredentialService
         await _resetTokenRepo.UpdateAsync(token, ct);
         await _credentialRepo.UpdateAsync(credential, ct);
         await _historyRepo.AddAsync(PasswordHistory.Create(token.UserId, newHash, credential.TenantId), ct);
-        await _unitOfWork.SaveChangesAsync(ct);
+
+        try
+        {
+            await _unitOfWork.SaveChangesAsync(ct);
+        }
+        catch (BedrockConcurrencyException)
+        {
+            // Two parallel requests presenting the same reset token can both load the token
+            // (separate per-request DbContexts) before either save commits, both pass the
+            // IsValid check above, and both call MarkUsed() -- minting two independent password
+            // resets from one reset token. RowVersion makes the loser's save fail here instead
+            // of silently consuming the token twice -- surfaced identically to an
+            // already-used/expired token, since that is exactly what this is from the caller's
+            // perspective.
+            throw new BedrockValidationException("The password reset link is invalid or has expired.");
+        }
+
         await _refreshTokenService.RevokeAllAsync(token.UserId, byIp, ct);
         await _auditRepo.AddAsync(
             AuditEntry.Create(AuditEventType.PasswordReset, byIp, "unknown",
@@ -345,7 +488,16 @@ internal sealed partial class CredentialService : ICredentialService
         {
             _ = _hasher.Hash(password); // constant-time: prevent email enumeration
             await IncrementIpFailCountAsync(ip, ct);
-            await _auditRepo.AddAsync(AuditEntry.Create(AuditEventType.LoginFailed, ip, userAgent), ct);
+            // Stamped from the ambient tenant context -- there's no credential here to read a
+            // tenant from, but leaving this null (this codebase's query filters treat a null
+            // TenantId as visible to EVERY tenant, not hidden from any) leaked "someone tried an
+            // unknown email from IP X at time Y" into every OTHER tenant's own audit log view in
+            // a genuinely multi-tenant deployment, unlike every other branch of this same method
+            // (e.g. the IsLockedOut branch just below), which already stamps from the real
+            // credential's own tenant.
+            await _auditRepo.AddAsync(
+                AuditEntry.Create(AuditEventType.LoginFailed, ip, userAgent,
+                    tenantId: _tenantContext.GetTenantId()), ct);
             await _unitOfWork.SaveChangesAsync(ct);
             LogLoginFailedUnknownUser(_logger, ip);
             BedrockTelemetry.LoginFailures.Add(1);
@@ -373,10 +525,27 @@ internal sealed partial class CredentialService : ICredentialService
             return FirstFactorResult.Locked(credential.UserId, credential.LockoutEnd!.Value);
         }
 
+        if (credential.IsSuspended)
+        {
+            // Already safe in practice today -- Anonymize() empties PasswordHash, so the real
+            // Verify() below would fail regardless -- but checked explicitly anyway rather than
+            // relying on that coincidence, matching every other auth path's new IsSuspended
+            // check. Same constant-time rationale as the IsLockedOut branch above.
+            _ = _hasher.Verify(password, credential.PasswordHash);
+            await IncrementIpFailCountAsync(ip, ct);
+            await _auditRepo.AddAsync(
+                AuditEntry.Create(AuditEventType.LoginFailed, ip, userAgent,
+                    credential.UserId, tenantId: credential.TenantId), ct);
+            await _unitOfWork.SaveChangesAsync(ct);
+            BedrockTelemetry.LoginFailures.Add(1);
+            activity?.SetTag("bedrock.result", "locked");
+            return FirstFactorResult.Locked(credential.UserId, DateTime.UtcNow.AddYears(100));
+        }
+
         if (!_hasher.Verify(password, credential.PasswordHash))
         {
             await IncrementIpFailCountAsync(ip, ct);
-            credential.RecordFailedLogin(_options.Lockout.MaxFailedAttempts, _options.Lockout.Duration);
+            credential.RecordFailedLogin(_options.Lockout);
             await _credentialRepo.UpdateAsync(credential, ct);
 
             var auditType = credential.IsLockedOut() ? AuditEventType.AccountLocked : AuditEventType.LoginFailed;
@@ -401,6 +570,19 @@ internal sealed partial class CredentialService : ICredentialService
             BedrockTelemetry.LoginFailures.Add(1);
             activity?.SetTag("bedrock.result", "failed");
             return FirstFactorResult.Failed();
+        }
+
+        // Password correct, but an admin-forced password expiry blocks login outright until the
+        // user resets it via the forgot-password flow -- otherwise ExpirePasswordAsync sets a
+        // field nothing ever enforces.
+        if (credential.IsPasswordExpired())
+        {
+            await _auditRepo.AddAsync(
+                AuditEntry.Create(AuditEventType.LoginBlockedPasswordExpired, ip, userAgent,
+                    credential.UserId, tenantId: credential.TenantId), ct);
+            await _unitOfWork.SaveChangesAsync(ct);
+            activity?.SetTag("bedrock.result", "password_expired");
+            return FirstFactorResult.PasswordExpired(credential.UserId);
         }
 
         // Password correct — stage all mutations; single save per code path below
@@ -464,7 +646,10 @@ internal sealed partial class CredentialService : ICredentialService
                 if (method == MfaMethod.EmailOtp)
                     await _emailSender.SendMfaOtpAsync(credential.Email, rawCode, ct);
                 else
-                    await _smsSender.SendOtpAsync(credential.Email, rawCode, ct);
+                    // credential.PhoneNumber is guaranteed non-null here -- SetupOtpAsync is the
+                    // only place MfaMethod is ever set to SmsOtp, and it refuses to do so without
+                    // a phone number on file.
+                    await _smsSender.SendOtpAsync(credential.PhoneNumber!, rawCode, ct);
             }
 
             var challengeExpiry = DateTime.UtcNow.Add(_options.TokenExpiry.MfaChallenge);
@@ -513,7 +698,7 @@ internal sealed partial class CredentialService : ICredentialService
                 // First encounter: set grace period, record device, single save
                 var gracePeriodEnd = _mfaPolicy.SetGracePeriod(credential);
                 await _credentialRepo.UpdateAsync(credential, ct);
-                await _anomalyDetector.RecordDeviceAsync(credential.UserId, fingerprintHash, ipBlock, userAgent, ct);
+                await _anomalyDetector.RecordDeviceAsync(credential.UserId, fingerprintHash, ipBlock, userAgent, credential.TenantId, ct);
                 await _unitOfWork.SaveChangesAsync(ct);
                 if (wasLocked)
                     await _eventPublisher.PublishAsync(new AccountUnlockedEvent(credential.UserId, DateTime.UtcNow), ct);
@@ -525,7 +710,7 @@ internal sealed partial class CredentialService : ICredentialService
             }
 
             // Already in grace period: record device, single save
-            await _anomalyDetector.RecordDeviceAsync(credential.UserId, fingerprintHash, ipBlock, userAgent, ct);
+            await _anomalyDetector.RecordDeviceAsync(credential.UserId, fingerprintHash, ipBlock, userAgent, credential.TenantId, ct);
             await _unitOfWork.SaveChangesAsync(ct);
             if (wasLocked)
                 await _eventPublisher.PublishAsync(new AccountUnlockedEvent(credential.UserId, DateTime.UtcNow), ct);
@@ -538,7 +723,7 @@ internal sealed partial class CredentialService : ICredentialService
         }
 
         // Full success — record device, single save
-        await _anomalyDetector.RecordDeviceAsync(credential.UserId, fingerprintHash, ipBlock, userAgent, ct);
+        await _anomalyDetector.RecordDeviceAsync(credential.UserId, fingerprintHash, ipBlock, userAgent, credential.TenantId, ct);
         await _unitOfWork.SaveChangesAsync(ct);
 
         if (wasLocked)
@@ -574,6 +759,12 @@ internal sealed partial class CredentialService : ICredentialService
         if (credential.IsLockedOut())
             throw new BedrockAccountLockedException(credential.LockoutEnd!.Value, credential.IsAdminLocked);
 
+        // AnonymizeAsync never invalidates an already-issued MFA challenge -- without this, a
+        // challenge created just before an account was anonymized could still be consumed here
+        // afterward, minting a brand-new session for an erased account.
+        if (credential.IsSuspended)
+            throw BedrockAccountLockedException.ForSuspendedAccount();
+
         var verified = false;
 
         switch (challenge.Method)
@@ -607,7 +798,7 @@ internal sealed partial class CredentialService : ICredentialService
 
         if (!verified)
         {
-            credential.RecordFailedLogin(_options.Lockout.MaxFailedAttempts, _options.Lockout.Duration);
+            credential.RecordFailedLogin(_options.Lockout);
             await _credentialRepo.UpdateAsync(credential, ct);
             await _auditRepo.AddAsync(
                 AuditEntry.Create(AuditEventType.MfaChallengeFailed, ip, userAgent,
@@ -635,9 +826,24 @@ internal sealed partial class CredentialService : ICredentialService
         // is keyed on (not AnomalyDetector.ComputeFingerprint(userAgent, ip), a different value
         // space) so a device recorded here is actually recognized by a later plain-password login.
         var ipBlock = _anomalyDetector.ExtractIpBlock(ip);
-        await _anomalyDetector.RecordDeviceAsync(challenge.UserId, fingerprintHash, ipBlock, userAgent, ct);
+        await _anomalyDetector.RecordDeviceAsync(challenge.UserId, fingerprintHash, ipBlock, userAgent, credential.TenantId, ct);
 
-        await _unitOfWork.SaveChangesAsync(ct);
+        try
+        {
+            await _unitOfWork.SaveChangesAsync(ct);
+        }
+        catch (BedrockConcurrencyException)
+        {
+            // Two parallel requests presenting the same challenge token (or, via the recovery
+            // fallback above, the same backup code) can both load the record (separate
+            // per-request DbContexts) before either save commits, both pass the IsValid /
+            // IsAvailable check, and both call MarkUsed() -- minting two independent sessions
+            // from one MFA code. MfaChallenge.RowVersion and RecoveryCode.RowVersion make the
+            // loser's save fail here instead of silently succeeding twice -- surfaced
+            // identically to an already-used/expired challenge, since that is exactly what this
+            // is from the caller's perspective.
+            throw new BedrockValidationException("The MFA challenge has expired or already been used.");
+        }
 
         await _eventPublisher.PublishAsync(
             new MfaChallengeSucceededEvent(challenge.UserId, ip, DateTime.UtcNow), ct);
@@ -654,6 +860,14 @@ internal sealed partial class CredentialService : ICredentialService
         var credential = await _credentialRepo.GetByUserIdAsync(userId, ct)
             ?? throw new BedrockValidationException("User not found.");
 
+        // Matching every other auth-adjacent path's lockout/suspension gate -- without this, a
+        // currently-valid session on an account that just got administratively suspended or
+        // locked out could still enroll a brand-new MFA method.
+        if (credential.IsLockedOut())
+            throw new BedrockAccountLockedException(credential.LockoutEnd!.Value, credential.IsAdminLocked);
+        if (credential.IsSuspended)
+            throw BedrockAccountLockedException.ForSuspendedAccount();
+
         var issuer = string.IsNullOrEmpty(_options.Mfa.Issuer) ? "Bedrock" : _options.Mfa.Issuer;
         var (plainSecret, qrUri) = _mfaService.GenerateTotpSetup(credential.Email, issuer);
         var encryptedSecret = _mfaService.EncryptSecret(plainSecret);
@@ -665,10 +879,17 @@ internal sealed partial class CredentialService : ICredentialService
         return new TotpSetupResult(qrUri);
     }
 
-    public async Task<RecoveryCodesResult> ConfirmTotpAsync(Guid userId, string code, CancellationToken ct = default)
+    public async Task<RecoveryCodesResult> ConfirmTotpAsync(
+        Guid userId, string code, string ipAddress, string userAgent, CancellationToken ct = default)
     {
         var credential = await _credentialRepo.GetByUserIdAsync(userId, ct)
             ?? throw new BedrockValidationException("User not found.");
+
+        // Matching every other auth-adjacent path's lockout/suspension gate.
+        if (credential.IsLockedOut())
+            throw new BedrockAccountLockedException(credential.LockoutEnd!.Value, credential.IsAdminLocked);
+        if (credential.IsSuspended)
+            throw BedrockAccountLockedException.ForSuspendedAccount();
 
         if (credential.TotpSecretEncrypted is null)
             throw new BedrockValidationException("TOTP setup has not been initiated.");
@@ -687,7 +908,7 @@ internal sealed partial class CredentialService : ICredentialService
         await _recoveryCodeRepo.AddRangeAsync(codeEntities, ct);
 
         await _auditRepo.AddAsync(
-            AuditEntry.Create(AuditEventType.MfaEnabled, "unknown", "unknown",
+            AuditEntry.Create(AuditEventType.MfaEnabled, ipAddress, userAgent,
                 userId, tenantId: credential.TenantId), ct);
 
         await _unitOfWork.SaveChangesAsync(ct);
@@ -696,13 +917,28 @@ internal sealed partial class CredentialService : ICredentialService
         return new RecoveryCodesResult(plainCodes);
     }
 
-    public async Task<RecoveryCodesResult> SetupOtpAsync(Guid userId, MfaMethod method, CancellationToken ct = default)
+    public async Task<RecoveryCodesResult> SetupOtpAsync(
+        Guid userId, MfaMethod method, string ipAddress, string userAgent, CancellationToken ct = default)
     {
         if (method is not (MfaMethod.EmailOtp or MfaMethod.SmsOtp))
             throw new BedrockValidationException("Method must be EmailOtp or SmsOtp.");
 
         var credential = await _credentialRepo.GetByUserIdAsync(userId, ct)
             ?? throw new BedrockValidationException("User not found.");
+
+        // Matching every other auth-adjacent path's lockout/suspension gate.
+        if (credential.IsLockedOut())
+            throw new BedrockAccountLockedException(credential.LockoutEnd!.Value, credential.IsAdminLocked);
+        if (credential.IsSuspended)
+            throw BedrockAccountLockedException.ForSuspendedAccount();
+
+        // SmsOtp has nowhere to deliver to without a phone number on file -- enforced here,
+        // at the one place MfaMethod is ever set to SmsOtp, so every call site that later sends
+        // an SMS OTP (LoginFirstFactorAsync, VerifyMagicLinkAsync) can rely on
+        // credential.PhoneNumber being non-null whenever MfaMethod == SmsOtp, rather than each
+        // needing its own fallback for a state that should never exist.
+        if (method == MfaMethod.SmsOtp && credential.PhoneNumber is null)
+            throw new BedrockValidationException("SMS OTP requires a phone number on file for this account.");
 
         credential.EnableMfa(method);
         await _credentialRepo.UpdateAsync(credential, ct);
@@ -714,7 +950,7 @@ internal sealed partial class CredentialService : ICredentialService
         await _recoveryCodeRepo.AddRangeAsync(codeEntities, ct);
 
         await _auditRepo.AddAsync(
-            AuditEntry.Create(AuditEventType.MfaEnabled, "unknown", "unknown",
+            AuditEntry.Create(AuditEventType.MfaEnabled, ipAddress, userAgent,
                 userId, tenantId: credential.TenantId), ct);
 
         await _unitOfWork.SaveChangesAsync(ct);
@@ -723,10 +959,17 @@ internal sealed partial class CredentialService : ICredentialService
         return new RecoveryCodesResult(plainCodes);
     }
 
-    public async Task<RecoveryCodesResult> RegenerateRecoveryCodesAsync(Guid userId, CancellationToken ct = default)
+    public async Task<RecoveryCodesResult> RegenerateRecoveryCodesAsync(
+        Guid userId, string ipAddress, string userAgent, CancellationToken ct = default)
     {
         var credential = await _credentialRepo.GetByUserIdAsync(userId, ct)
             ?? throw new BedrockValidationException("User not found.");
+
+        // Matching every other auth-adjacent path's lockout/suspension gate.
+        if (credential.IsLockedOut())
+            throw new BedrockAccountLockedException(credential.LockoutEnd!.Value, credential.IsAdminLocked);
+        if (credential.IsSuspended)
+            throw BedrockAccountLockedException.ForSuspendedAccount();
 
         if (!credential.MfaEnabled)
             throw new BedrockValidationException("MFA is not enabled for this user.");
@@ -738,17 +981,26 @@ internal sealed partial class CredentialService : ICredentialService
         await _recoveryCodeRepo.AddRangeAsync(codeEntities, ct);
 
         await _auditRepo.AddAsync(
-            AuditEntry.Create(AuditEventType.RecoveryCodesRegenerated, "unknown", "unknown",
+            AuditEntry.Create(AuditEventType.RecoveryCodesRegenerated, ipAddress, userAgent,
                 userId, tenantId: credential.TenantId), ct);
 
         await _unitOfWork.SaveChangesAsync(ct);
         return new RecoveryCodesResult(plainCodes);
     }
 
-    public async Task DisableMfaAsync(Guid userId, CancellationToken ct = default)
+    public async Task DisableMfaAsync(
+        Guid userId, string ipAddress, string userAgent, CancellationToken ct = default)
     {
         var credential = await _credentialRepo.GetByUserIdAsync(userId, ct)
             ?? throw new BedrockValidationException("User not found.");
+
+        // Matching every other auth-adjacent path's lockout/suspension gate -- without this, a
+        // currently-valid session on an account that just got administratively suspended or
+        // locked out could still strip its own MFA protection.
+        if (credential.IsLockedOut())
+            throw new BedrockAccountLockedException(credential.LockoutEnd!.Value, credential.IsAdminLocked);
+        if (credential.IsSuspended)
+            throw BedrockAccountLockedException.ForSuspendedAccount();
 
         credential.DisableMfa();
         await _credentialRepo.UpdateAsync(credential, ct);
@@ -756,7 +1008,7 @@ internal sealed partial class CredentialService : ICredentialService
         await _recoveryCodeRepo.InvalidateAllForUserAsync(userId, ct);
 
         await _auditRepo.AddAsync(
-            AuditEntry.Create(AuditEventType.MfaDisabled, "unknown", "unknown",
+            AuditEntry.Create(AuditEventType.MfaDisabled, ipAddress, userAgent,
                 userId, tenantId: credential.TenantId), ct);
 
         await _unitOfWork.SaveChangesAsync(ct);
@@ -775,6 +1027,12 @@ internal sealed partial class CredentialService : ICredentialService
     {
         var credential = await _credentialRepo.GetByUserIdAsync(userId, ct)
             ?? throw new BedrockValidationException("User not found.");
+
+        // Matching every other auth-adjacent path's lockout/suspension gate.
+        if (credential.IsLockedOut())
+            throw new BedrockAccountLockedException(credential.LockoutEnd!.Value, credential.IsAdminLocked);
+        if (credential.IsSuspended)
+            throw BedrockAccountLockedException.ForSuspendedAccount();
 
         if (await _credentialRepo.ExistsByEmailAsync(newEmail, ct))
             throw new BedrockValidationException("This email address is already in use.");
@@ -809,6 +1067,12 @@ internal sealed partial class CredentialService : ICredentialService
         var credential = await _credentialRepo.GetByUserIdAsync(token.UserId, ct)
             ?? throw new BedrockValidationException("The email change link is invalid or has expired.");
 
+        // This endpoint is [AllowAnonymous] (just a valid token, no session) -- without this, an
+        // email-change token requested before an account was suspended could still be redeemed
+        // afterward, with zero authentication, to change a suspended account's login email.
+        if (credential.IsSuspended)
+            throw new BedrockValidationException("The email change link is invalid or has expired.");
+
         // Guard: another user may have registered the target address while the token was pending
         if (await _credentialRepo.ExistsByEmailAsync(token.NewEmail, ct))
             throw new BedrockValidationException("This email address is already in use.");
@@ -818,7 +1082,21 @@ internal sealed partial class CredentialService : ICredentialService
 
         await _emailChangeTokenRepo.UpdateAsync(token, ct);
         await _credentialRepo.UpdateAsync(credential, ct);
-        await _unitOfWork.SaveChangesAsync(ct);
+
+        try
+        {
+            await _unitOfWork.SaveChangesAsync(ct);
+        }
+        catch (BedrockConcurrencyException)
+        {
+            // Two parallel requests presenting the same email-change token can both load the
+            // token (separate per-request DbContexts) before either save commits, both pass
+            // the IsValid check above, and both call MarkUsed(). RowVersion makes the loser's
+            // save fail here instead of silently consuming the token twice -- surfaced
+            // identically to an already-used/expired token, since that is exactly what this is
+            // from the caller's perspective.
+            throw new BedrockValidationException("The email change link is invalid or has expired.");
+        }
 
         await _refreshTokenService.RevokeAllAsync(credential.UserId, "email-change", ct);
 
@@ -839,7 +1117,14 @@ internal sealed partial class CredentialService : ICredentialService
     {
         var credential = await _credentialRepo.GetByEmailAsync(email, ct);
 
-        if (credential is null || !credential.EmailConfirmed || credential.IsLockedOut())
+        // IsSuspended -- not just IsLockedOut -- matching every other auth-adjacent path in this
+        // file (LoginFirstFactorAsync, VerifyMagicLinkAsync, PasskeyService, RefreshTokenService,
+        // ExternalLoginService all gate on it explicitly). Without this, Suspend() (which, unlike
+        // Anonymize(), leaves the email untouched) still got a magic-link email sent and a token
+        // persisted for an administratively-suspended account -- VerifyMagicLinkAsync's own
+        // IsSuspended check stops it from ever being redeemed, but there's no reason to email or
+        // mutate state for a suspended account in the first place.
+        if (credential is null || !credential.EmailConfirmed || credential.IsLockedOut() || credential.IsSuspended)
             return;
 
         await _magicLinkTokenRepo.InvalidateAllForUserAsync(credential.UserId, ct);
@@ -879,12 +1164,41 @@ internal sealed partial class CredentialService : ICredentialService
         if (credential.IsLockedOut())
             return FirstFactorResult.Locked(credential.UserId, credential.LockoutEnd!.Value);
 
+        // AnonymizeAsync never invalidates an already-issued magic-link token -- without this, a
+        // link emailed just before an account was anonymized could still be consumed here
+        // afterward, minting a brand-new session for an erased account. Reuses the same
+        // 100-year-out sentinel convention as AdminLock so the controller's existing Locked
+        // handling (capped Retry-After, generic message) applies unchanged.
+        if (credential.IsSuspended)
+            return FirstFactorResult.Locked(credential.UserId, DateTime.UtcNow.AddYears(100));
+
         token.MarkUsed();
         await _magicLinkTokenRepo.UpdateAsync(token, ct);
 
         await _auditRepo.AddAsync(
             AuditEntry.Create(AuditEventType.MagicLinkConsumed, ipAddress, userAgent,
                 credential.UserId, tenantId: credential.TenantId), ct);
+
+        // Two parallel requests presenting the same magic-link token can both load the token
+        // (separate per-request DbContexts) before either save commits, both pass the IsValid
+        // check above, and both call MarkUsed() -- minting two independent sessions from one
+        // link. RowVersion makes the loser's save throw BedrockConcurrencyException instead of
+        // silently consuming the token twice. Whichever of the branches below runs, its save is
+        // the first to persist MarkUsed() along that path, so each one must be guarded the same
+        // way; surfaced identically to an invalid/expired token, since that is exactly what this
+        // is from the caller's perspective.
+        async Task<bool> TrySaveMagicLinkAsync()
+        {
+            try
+            {
+                await _unitOfWork.SaveChangesAsync(ct);
+                return true;
+            }
+            catch (BedrockConcurrencyException)
+            {
+                return false;
+            }
+        }
 
         // Enrolled MFA challenge
         if (credential.MfaEnabled && credential.MfaMethod.HasValue)
@@ -905,7 +1219,10 @@ internal sealed partial class CredentialService : ICredentialService
                 if (method == MfaMethod.EmailOtp)
                     await _emailSender.SendMfaOtpAsync(credential.Email, rawCode, ct);
                 else
-                    await _smsSender.SendOtpAsync(credential.Email, rawCode, ct);
+                    // credential.PhoneNumber is guaranteed non-null here -- SetupOtpAsync is the
+                    // only place MfaMethod is ever set to SmsOtp, and it refuses to do so without
+                    // a phone number on file.
+                    await _smsSender.SendOtpAsync(credential.PhoneNumber!, rawCode, ct);
             }
 
             var challengeExpiry = DateTime.UtcNow.Add(_options.TokenExpiry.MfaChallenge);
@@ -913,7 +1230,8 @@ internal sealed partial class CredentialService : ICredentialService
                 credential.UserId, method, codeHash, ipAddress, userAgent, challengeExpiry, credential.TenantId);
             await _mfaChallengeRepo.AddAsync(challenge, ct);
 
-            await _unitOfWork.SaveChangesAsync(ct);
+            if (!await TrySaveMagicLinkAsync())
+                return FirstFactorResult.Failed();
             LogMagicLinkConsumed(_logger, credential.UserId, credential.TenantId);
 
             var challengeToken = _tokenService.GenerateChallengeToken(challenge.Id, credential.UserId);
@@ -926,7 +1244,8 @@ internal sealed partial class CredentialService : ICredentialService
         {
             if (_mfaPolicy.GracePeriodExpired(credential))
             {
-                await _unitOfWork.SaveChangesAsync(ct);
+                if (!await TrySaveMagicLinkAsync())
+                    return FirstFactorResult.Failed();
                 LogMagicLinkConsumed(_logger, credential.UserId, credential.TenantId);
                 var enrollmentToken = _tokenService.GenerateEnrollmentToken(credential.UserId);
                 return FirstFactorResult.EnrollmentRequired(credential.UserId, enrollmentToken);
@@ -941,19 +1260,22 @@ internal sealed partial class CredentialService : ICredentialService
             {
                 var gracePeriodEnd = _mfaPolicy.SetGracePeriod(credential);
                 await _credentialRepo.UpdateAsync(credential, ct);
-                await _anomalyDetector.RecordDeviceAsync(credential.UserId, fingerprintHash, ipBlock, userAgent, ct);
-                await _unitOfWork.SaveChangesAsync(ct);
+                await _anomalyDetector.RecordDeviceAsync(credential.UserId, fingerprintHash, ipBlock, userAgent, credential.TenantId, ct);
+                if (!await TrySaveMagicLinkAsync())
+                    return FirstFactorResult.Failed();
                 LogMagicLinkConsumed(_logger, credential.UserId, credential.TenantId);
                 return FirstFactorResult.SuccessInGracePeriod(credential.UserId, gracePeriodEnd);
             }
 
-            await _anomalyDetector.RecordDeviceAsync(credential.UserId, fingerprintHash, ipBlock, userAgent, ct);
-            await _unitOfWork.SaveChangesAsync(ct);
+            await _anomalyDetector.RecordDeviceAsync(credential.UserId, fingerprintHash, ipBlock, userAgent, credential.TenantId, ct);
+            if (!await TrySaveMagicLinkAsync())
+                return FirstFactorResult.Failed();
             LogMagicLinkConsumed(_logger, credential.UserId, credential.TenantId);
             return FirstFactorResult.SuccessInGracePeriod(credential.UserId, credential.MfaGracePeriodEndsAt!.Value);
         }
 
-        await _unitOfWork.SaveChangesAsync(ct);
+        if (!await TrySaveMagicLinkAsync())
+            return FirstFactorResult.Failed();
         LogMagicLinkConsumed(_logger, credential.UserId, credential.TenantId);
         return FirstFactorResult.Success(credential.UserId, credential.MfaEnabled);
     }
@@ -962,7 +1284,7 @@ internal sealed partial class CredentialService : ICredentialService
     // Account erasure
     // -------------------------------------------------------------------------
 
-    public async Task AnonymizeAsync(Guid userId, CancellationToken ct = default)
+    public async Task AnonymizeAsync(Guid userId, string ipAddress, string? adminId = null, CancellationToken ct = default)
     {
         var credential = await _credentialRepo.GetByUserIdAsync(userId, ct)
             ?? throw new BedrockValidationException("User not found.");
@@ -972,14 +1294,58 @@ internal sealed partial class CredentialService : ICredentialService
         await _credentialRepo.UpdateAsync(credential, ct);
         await _unitOfWork.SaveChangesAsync(ct);
 
-        await _refreshTokenService.RevokeAllAsync(userId, "system", ct);
+        await _refreshTokenService.RevokeAllAsync(userId, ipAddress, ct);
 
+        // metadata carries the acting admin's id for an admin-triggered erasure (null for
+        // self-service) -- previously this was the one destructive admin action whose audit
+        // entry couldn't answer "which admin did this," unlike every sibling BedrockAdminService
+        // action, which all record metadata: adminId.ToString().
         await _auditRepo.AddAsync(
-            AuditEntry.Create(AuditEventType.AccountAnonymized, "system", "unknown",
-                userId, tenantId: tenantId), ct);
+            AuditEntry.Create(AuditEventType.AccountAnonymized, ipAddress, "unknown",
+                userId, metadata: adminId, tenantId: tenantId), ct);
 
         await _unitOfWork.SaveChangesAsync(ct);
         LogAccountAnonymized(_logger, userId, tenantId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Impersonation
+    // -------------------------------------------------------------------------
+
+    public async Task<AccessTokenDescriptor> ImpersonateAsync(
+        Guid adminUserId, Guid targetUserId, string ipAddress, string userAgent, CancellationToken ct = default)
+    {
+        var credential = await _credentialRepo.GetByUserIdAsync(targetUserId, ct)
+            ?? throw new BedrockValidationException("User not found.");
+
+        // Mints a token for the TARGET's own identity -- tenant, roles, claims all resolved
+        // against targetUserId, never adminUserId -- so the consuming application's own
+        // permission checks see exactly what the target would see. is_impersonation is the one
+        // extra marker the consuming app's own authorization layer needs to tell this token
+        // apart from a real session and enforce read-only -- Bedrock itself has no concept of
+        // read-only vs. write actions to enforce that distinction.
+        var extraClaims = await _enricher.EnrichAsync(targetUserId, ct);
+        var roles = await _enricher.GetRolesAsync(targetUserId, ct);
+        var claimsWithImpersonation = new Dictionary<string, string>(extraClaims)
+        {
+            ["impersonated_by"] = adminUserId.ToString(),
+            ["is_impersonation"] = "true",
+        };
+
+        var tokenDescriptor = await _tokenIssuer.IssueAccessTokenAsync(
+            targetUserId, credential.Email, roles, credential.TenantId, claimsWithImpersonation, ct);
+
+        // metadata carries the acting admin's id -- the same "which admin did this" convention
+        // AnonymizeAsync's own audit entry already follows, load-bearing here since every
+        // impersonation token's own claims are the TARGET's, never the admin's, so without this
+        // the audit trail would have no record of who actually initiated the session at all.
+        await _auditRepo.AddAsync(
+            AuditEntry.Create(AuditEventType.ImpersonationStarted, ipAddress, userAgent,
+                targetUserId, metadata: adminUserId.ToString(), tenantId: credential.TenantId), ct);
+        await _unitOfWork.SaveChangesAsync(ct);
+
+        LogImpersonationStarted(_logger, adminUserId, targetUserId, credential.TenantId);
+        return tokenDescriptor;
     }
 
     // -------------------------------------------------------------------------
@@ -1006,6 +1372,12 @@ internal sealed partial class CredentialService : ICredentialService
 
     [LoggerMessage(1007, LogLevel.Information, "Email verified: userId={UserId} tenant={TenantId}")]
     private static partial void LogEmailVerified(ILogger logger, Guid userId, string? tenantId);
+
+    [LoggerMessage(1014, LogLevel.Information, "Phone verified: userId={UserId} tenant={TenantId}")]
+    private static partial void LogPhoneVerified(ILogger logger, Guid userId, string? tenantId);
+
+    [LoggerMessage(1015, LogLevel.Information, "Impersonation started: admin={AdminUserId} target={TargetUserId} tenant={TenantId}")]
+    private static partial void LogImpersonationStarted(ILogger logger, Guid adminUserId, Guid targetUserId, string? tenantId);
 
     [LoggerMessage(1008, LogLevel.Information, "Password reset completed: userId={UserId} tenant={TenantId}")]
     private static partial void LogPasswordResetCompleted(ILogger logger, Guid userId, string? tenantId);
@@ -1035,9 +1407,41 @@ internal sealed partial class CredentialService : ICredentialService
             return;
         var ipBlock = _anomalyDetector.ExtractIpBlock(ip);
         var key = $"Bedrock:ip-fail:{ipBlock}";
-        var raw = await _cache.GetAsync(key, ct);
-        var count = raw is null ? 0 : int.Parse(raw);
-        await _cache.SetAsync(key, (count + 1).ToString(), _options.IpRateLimit.IpLockoutWindow, ct);
+
+        // The read-then-write below is not atomic on its own -- a scripted, parallelized
+        // credential-stuffing run firing many failed logins from the same IP block
+        // concurrently (rather than one at a time) can have them all read the same stale count
+        // before any writes back the incremented value, so the real failure total races far
+        // past MaxFailedAttemptsPerIp before the separate check in LoginFirstFactorAsync (which
+        // reads this same key) ever sees it exceeded -- exactly the attack this limiter exists
+        // to blunt. TryAcquireLockAsync/ReleaseLockAsync (the same primitive
+        // RefreshTokenService.IssueAsync already uses) makes the read-increment-write atomic.
+        var lockKey = $"Bedrock:ip-fail-lock:{ipBlock}";
+        var lockAcquired = false;
+        for (var attempt = 0; attempt < 20 && !lockAcquired; attempt++)
+        {
+            lockAcquired = await _cache.TryAcquireLockAsync(lockKey, TimeSpan.FromSeconds(5), ct);
+            if (!lockAcquired)
+                await Task.Delay(25, ct);
+        }
+
+        // Best-effort: this call sits inside a larger "record failure" flow that must still
+        // complete and respond even if a sibling concurrent failure holds the lock for its full
+        // duration -- one uncounted attempt under heavy concurrent attack is an acceptable
+        // trade-off against blocking (or failing) the login response entirely.
+        if (!lockAcquired)
+            return;
+
+        try
+        {
+            var raw = await _cache.GetAsync(key, ct);
+            var count = raw is null ? 0 : int.Parse(raw);
+            await _cache.SetAsync(key, (count + 1).ToString(), _options.IpRateLimit.IpLockoutWindow, ct);
+        }
+        finally
+        {
+            await _cache.ReleaseLockAsync(lockKey, ct);
+        }
     }
 
     private static string GenerateToken()

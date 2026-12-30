@@ -9,25 +9,28 @@ namespace Crestacle.Sentinel.EntityFramework.Caching;
 /// </summary>
 internal sealed class MemoryPermissionCache(IMemoryCache memoryCache, SentinelOptions options) : IPermissionCache
 {
-    private static string Key(string identityId) => $"sentinel:perms:{identityId}";
+    // tenantId is part of the key -- see IPermissionCache's own remarks for why: the same
+    // identity can hold real role memberships in more than one tenant and resolves a different
+    // permission set per tenant, so the key must distinguish them.
+    private static string Key(string identityId, string? tenantId) => $"sentinel:perms:{tenantId ?? "_"}:{identityId}";
 
-    public Task<HashSet<string>?> GetAsync(string identityId, CancellationToken ct = default)
+    public Task<HashSet<string>?> GetAsync(string identityId, string? tenantId, CancellationToken ct = default)
     {
-        memoryCache.TryGetValue(Key(identityId), out HashSet<string>? perms);
+        memoryCache.TryGetValue(Key(identityId, tenantId), out HashSet<string>? perms);
         return Task.FromResult(perms);
     }
 
-    public Task SetAsync(string identityId, HashSet<string> permissions, CancellationToken ct = default)
+    public Task SetAsync(string identityId, string? tenantId, HashSet<string> permissions, CancellationToken ct = default)
     {
         // TimeSpan.Zero means "no caching" — every request goes to the database.
         if (options.PermissionCacheTtl > TimeSpan.Zero)
-            memoryCache.Set(Key(identityId), permissions, options.PermissionCacheTtl);
+            memoryCache.Set(Key(identityId, tenantId), permissions, options.PermissionCacheTtl);
         return Task.CompletedTask;
     }
 
-    public Task InvalidateUserAsync(string identityId, CancellationToken ct = default)
+    public Task InvalidateUserAsync(string identityId, string? tenantId, CancellationToken ct = default)
     {
-        memoryCache.Remove(Key(identityId));
+        memoryCache.Remove(Key(identityId, tenantId));
         return Task.CompletedTask;
     }
 }

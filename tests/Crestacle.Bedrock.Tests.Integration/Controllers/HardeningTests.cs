@@ -33,7 +33,11 @@ public sealed class HardeningTests : IDisposable
     public HardeningTests()
     {
         _server = new BedrockTestServer(
-            configureServices: services => services.AddSingleton<IEmailSender>(_emailSender));
+            configureServices: services =>
+            {
+                services.AddSingleton<IEmailSender>(_emailSender);
+                services.AddScoped<IOtpService, FakeOtpService>();
+            });
         _client = _server.Client;
     }
 
@@ -457,6 +461,56 @@ public sealed class HardeningTests : IDisposable
     }
 
     // -------------------------------------------------------------------------
+    // change-password + step-up (MDL-047): required only when MFA is enabled
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task ChangePassword_MfaEnabledWithoutStepUp_Returns403AndDoesNotChange()
+    {
+        var email = "pw-change-mfa-nostepup@example.com";
+        var tokens = await RegisterActivateEnableMfaAndLoginAsync(email);
+        SetBearer(tokens.AccessToken);
+
+        // Correct current password, but no X-Step-Up-Token header.
+        var changeResp = await _client.PostAsJsonAsync(
+            "/api/bedrock/auth/change-password",
+            new ChangePasswordRequest(ValidPassword, "NewValidP@ssword2!"));
+        SetBearer(null);
+
+        changeResp.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+        var loginResp = await _client.PostAsJsonAsync(
+            "/api/bedrock/auth/login",
+            new LoginRequest(email, ValidPassword));
+        loginResp.StatusCode.Should().Be(HttpStatusCode.OK,
+            because: "the password must not have changed when the step-up check rejected the request");
+    }
+
+    [Fact]
+    public async Task ChangePassword_MfaEnabledWithStepUp_Succeeds()
+    {
+        var email = "pw-change-mfa-stepup@example.com";
+        var tokens = await RegisterActivateEnableMfaAndLoginAsync(email);
+        SetBearer(tokens.AccessToken);
+
+        var stepUpToken = await GetStepUpTokenAsync();
+        _client.DefaultRequestHeaders.Add("X-Step-Up-Token", stepUpToken);
+        var changeResp = await _client.PostAsJsonAsync(
+            "/api/bedrock/auth/change-password",
+            new ChangePasswordRequest(ValidPassword, "NewValidP@ssword2!"));
+        _client.DefaultRequestHeaders.Remove("X-Step-Up-Token");
+        SetBearer(null);
+
+        changeResp.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var loginResp = await _client.PostAsJsonAsync(
+            "/api/bedrock/auth/login",
+            new LoginRequest(email, "NewValidP@ssword2!"));
+        loginResp.StatusCode.Should().Be(HttpStatusCode.OK,
+            because: "the new password must be active after a step-up-confirmed change");
+    }
+
+    // -------------------------------------------------------------------------
     // Enumeration-safe endpoints always return 200
     // -------------------------------------------------------------------------
 
@@ -577,6 +631,45 @@ public sealed class HardeningTests : IDisposable
         var body = await ReadAsync<BedrockResponse<LoginResponse>>(resp);
         return body.Data!;
     }
+
+    private async Task<LoginResponse> RegisterActivateEnableMfaAndLoginAsync(string email)
+    {
+        await RegisterAndActivateAsync(email);
+
+        var credential = _server.DbContext.UserCredentials.First(c => c.Email == email);
+        credential.EnableMfa(Crestacle.Bedrock.Core.Enumerations.MfaMethod.EmailOtp);
+        await _server.DbContext.SaveChangesAsync();
+
+        var loginResp = await _client.PostAsJsonAsync(
+            "/api/bedrock/auth/login",
+            new LoginRequest(email, ValidPassword));
+        var loginBody = await ReadAsync<BedrockResponse<LoginResponse>>(loginResp);
+        var challengeToken = loginBody.Data!.ChallengeToken!;
+
+        var mfaResp = await _client.PostAsJsonAsync(
+            "/api/bedrock/auth/verify-2fa",
+            new VerifyMfaRequest(challengeToken, FakeOtpService.FixedCode));
+        var mfaBody = await ReadAsync<BedrockResponse<LoginResponse>>(mfaResp);
+        return mfaBody.Data!;
+    }
+
+    private async Task<string> GetStepUpTokenAsync()
+    {
+        var initiateResp = await _client.PostAsync("/api/bedrock/step-up/initiate", null);
+        initiateResp.EnsureSuccessStatusCode();
+        var initiateBody = await ReadAsync<BedrockResponse<StepUpInitiateResponse>>(initiateResp);
+
+        var verifyResp = await _client.PostAsJsonAsync(
+            "/api/bedrock/step-up/verify",
+            new VerifyStepUpRequest(initiateBody.Data!.ChallengeId, FakeOtpService.FixedCode));
+        verifyResp.EnsureSuccessStatusCode();
+        var verifyBody = await ReadAsync<BedrockResponse<StepUpVerifyResponse>>(verifyResp);
+        return verifyBody.Data!.StepUpToken;
+    }
+
+    private void SetBearer(string? token)
+        => _client.DefaultRequestHeaders.Authorization =
+            token is null ? null : new AuthenticationHeaderValue("Bearer", token);
 
     private static async Task<T> ReadAsync<T>(HttpResponseMessage response)
     {

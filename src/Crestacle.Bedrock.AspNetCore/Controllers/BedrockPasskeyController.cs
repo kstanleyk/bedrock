@@ -50,7 +50,11 @@ public sealed class BedrockPasskeyController : ControllerBase
         CancellationToken ct)
     {
         var userId = Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
-        await _passkeys.CompleteRegistrationAsync(userId, request.AttestationResponse, request.FriendlyName, ct);
+        var ip = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        var userAgent = Request.Headers.UserAgent.ToString();
+        if (string.IsNullOrWhiteSpace(userAgent)) userAgent = "unknown";
+
+        await _passkeys.CompleteRegistrationAsync(userId, request.AttestationResponse, request.FriendlyName, ip, userAgent, ct);
         return Ok(BedrockResponse.Ok());
     }
 
@@ -76,7 +80,11 @@ public sealed class BedrockPasskeyController : ControllerBase
     public async Task<ActionResult<BedrockResponse>> DeletePasskey(Guid id, CancellationToken ct)
     {
         var userId = Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
-        await _passkeys.DeletePasskeyAsync(id, userId, ct);
+        var ip = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        var userAgent = Request.Headers.UserAgent.ToString();
+        if (string.IsNullOrWhiteSpace(userAgent)) userAgent = "unknown";
+
+        await _passkeys.DeletePasskeyAsync(id, userId, ip, userAgent, ct);
         return Ok(BedrockResponse.Ok());
     }
 

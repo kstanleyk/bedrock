@@ -114,4 +114,47 @@ public sealed class UserRepositoryAddRoleAsyncTests
 
         await act.Should().ThrowAsync<SentinelNotFoundException>();
     }
+
+    [Fact]
+    public async Task AddRoleAsync_TargetUserBelongsToADifferentTenant_ThrowsNotFound()
+    {
+        // Regression: only the ROLE's tenant ownership was checked, never the TARGET USER's.
+        // A global role legitimately passes the role check for any tenant, so without this,
+        // a tenant-a actor holding only User.Update could attach a global role to an arbitrary
+        // tenant-b user by guessing/enumerating their userId.
+        await using var ctx = BuildContext();
+
+        var foreignUser = User.Create("identity-tenant-b-user", "user@tenant-b.test", tenantId: "tenant-b");
+        var globalRole = Role.Create("GlobalRole", "Global Role", RoleType.Default, tenantId: null);
+        ctx.Users.Add(foreignUser);
+        ctx.Roles.Add(globalRole);
+        await ctx.SaveChangesAsync();
+
+        var repo = BuildRepo(ctx, "tenant-a");
+
+        var act = async () => await repo.AddRoleAsync(foreignUser.Id, globalRole.Id);
+
+        await act.Should().ThrowAsync<SentinelNotFoundException>(
+            "a tenant-a actor must not be able to attach any role, even a global one, to a tenant-b user");
+        (await ctx.UserRoles.AnyAsync(ur => ur.UserId == foreignUser.Id)).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task AddRoleAsync_GlobalActor_CanAttachRoleToAnyTenantsUser()
+    {
+        await using var ctx = BuildContext();
+
+        var tenantBUser = User.Create("identity-tenant-b-user-2", "user2@tenant-b.test", tenantId: "tenant-b");
+        var globalRole = Role.Create("GlobalRole2", "Global Role 2", RoleType.Default, tenantId: null);
+        ctx.Users.Add(tenantBUser);
+        ctx.Roles.Add(globalRole);
+        await ctx.SaveChangesAsync();
+
+        var repo = BuildRepo(ctx, tenantId: null);
+
+        await repo.AddRoleAsync(tenantBUser.Id, globalRole.Id);
+
+        (await ctx.UserRoles.AnyAsync(ur => ur.UserId == tenantBUser.Id && ur.RoleId == globalRole.Id))
+            .Should().BeTrue("a global/super-admin actor must be able to assign a role to any tenant's user");
+    }
 }

@@ -36,12 +36,14 @@ public interface IInvitationService
     /// <param name="ipAddress">The requesting IP address, recorded in the audit log.</param>
     /// <param name="userAgent">The User-Agent header of the request.</param>
     /// <param name="ct">Cancellation token.</param>
-    /// <returns>A <see cref="TokenPair"/> the client can use immediately.</returns>
+    /// <returns>The issued <see cref="TokenPair"/> plus the invitation's own captured
+    /// <c>RoleHint</c>/<c>TenantId</c> and the new user's id/email, so the consuming application
+    /// can finish its own authorization setup right after acceptance.</returns>
     /// <exception cref="BedrockValidationException">
     /// Thrown when the token is unknown, already accepted, or expired; or when the
     /// password fails complexity validation.
     /// </exception>
-    Task<TokenPair> AcceptInvitationAsync(
+    Task<InvitationAcceptanceResult> AcceptInvitationAsync(
         string rawToken,
         string password,
         string ipAddress,

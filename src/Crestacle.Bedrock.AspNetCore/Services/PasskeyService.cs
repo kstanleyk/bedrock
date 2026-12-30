@@ -84,6 +84,8 @@ internal sealed partial class PasskeyService : IPasskeyService
         Guid userId,
         string attestationResponseJson,
         string? friendlyName,
+        string ipAddress,
+        string userAgent,
         CancellationToken ct = default)
     {
         var cachedOptionsJson = await _cache.GetAsync($"{RegCachePrefix}{userId}", ct)
@@ -117,6 +119,23 @@ internal sealed partial class PasskeyService : IPasskeyService
             ? string.Join(",", result.Transports.Select(t => t.ToString().ToLowerInvariant()))
             : null;
 
+        // Stamp from the registering user's own tenant (same source ExternalLoginService.
+        // PersistLinkAsync uses for ExternalIdentity) -- without this, every passkey ever
+        // registered was tenant-less regardless of the ambient deployment's tenant, breaking
+        // any future tenant-scoped reporting/erasure over passkeys.
+        var userCredential = await _credentialRepo.GetByUserIdAsync(userId, ct)
+            ?? throw new BedrockValidationException("User not found.");
+
+        // Matching CompleteAuthenticationAsync's own checks just below -- without this, a
+        // locked-out or administratively-suspended account could still register a BRAND-NEW
+        // passkey credential, adding a fresh authentication method for an account that's
+        // supposed to be locked out of authenticating at all.
+        if (userCredential.IsLockedOut())
+            throw new BedrockAccountLockedException(userCredential.LockoutEnd!.Value, userCredential.IsAdminLocked);
+
+        if (userCredential.IsSuspended)
+            throw BedrockAccountLockedException.ForSuspendedAccount();
+
         var credential = PasskeyCredential.Create(
             userId,
             result.Id,
@@ -125,11 +144,12 @@ internal sealed partial class PasskeyService : IPasskeyService
             transports: transports,
             isBackedUp: result.IsBackedUp,
             friendlyName: friendlyName,
-            tenantId: null);
+            tenantId: userCredential.TenantId);
 
         await _passkeyRepo.AddAsync(credential, ct);
         await _auditRepo.AddAsync(
-            AuditEntry.Create(AuditEventType.PasskeyRegistered, "unknown", "unknown", userId), ct);
+            AuditEntry.Create(AuditEventType.PasskeyRegistered, ipAddress, userAgent,
+                userId, tenantId: userCredential.TenantId), ct);
         await _unitOfWork.SaveChangesAsync(ct);
 
         await _cache.RemoveAsync($"{RegCachePrefix}{userId}", ct);
@@ -238,6 +258,12 @@ internal sealed partial class PasskeyService : IPasskeyService
         if (userCredential.IsLockedOut())
             throw new BedrockAccountLockedException(userCredential.LockoutEnd!.Value, userCredential.IsAdminLocked);
 
+        // Without this, a user who deleted/anonymized their account (GDPR/CCPA erasure) could
+        // still fully re-authenticate via a registered passkey and mint a brand-new session --
+        // Anonymize() never touches passkey credentials, and IsLockedOut() alone doesn't catch it.
+        if (userCredential.IsSuspended)
+            throw BedrockAccountLockedException.ForSuspendedAccount();
+
         await _auditRepo.AddAsync(
             AuditEntry.Create(AuditEventType.PasskeyAuthenticated, ipAddress, userAgent,
                 storedCred.UserId, tenantId: userCredential.TenantId), ct);
@@ -246,7 +272,10 @@ internal sealed partial class PasskeyService : IPasskeyService
 
         await _cache.RemoveAsync($"{AuthCachePrefix}{challengeKey}", ct);
 
-        // Passkey login is phishing-resistant and satisfies both factors — issue tokens directly.
+        // Deliberate risk acceptance, documented on IPasskeyService.CompleteAuthenticationAsync:
+        // passkey login is phishing-resistant and satisfies both factors, so tokens are issued
+        // directly without the anomaly/grace-period/IP-rate-limit checks LoginFirstFactorAsync
+        // runs. Lockout (just above) is still enforced on this path.
         var tokens = await _refreshTokenService.IssueAsync(
             storedCred.UserId,
             userCredential.Email,
@@ -268,7 +297,8 @@ internal sealed partial class PasskeyService : IPasskeyService
     public async Task<IReadOnlyList<PasskeyCredential>> GetPasskeysAsync(Guid userId, CancellationToken ct = default)
         => await _passkeyRepo.GetForUserAsync(userId, ct);
 
-    public async Task DeletePasskeyAsync(Guid passkeyId, Guid requestingUserId, CancellationToken ct = default)
+    public async Task DeletePasskeyAsync(
+        Guid passkeyId, Guid requestingUserId, string ipAddress, string userAgent, CancellationToken ct = default)
     {
         var credential = await _passkeyRepo.GetByIdAsync(passkeyId, ct)
             ?? throw new BedrockValidationException("Passkey not found.");
@@ -280,7 +310,7 @@ internal sealed partial class PasskeyService : IPasskeyService
 
         await _passkeyRepo.DeleteAsync(credential, ct);
         await _auditRepo.AddAsync(
-            AuditEntry.Create(AuditEventType.PasskeyDeleted, "unknown", "unknown",
+            AuditEntry.Create(AuditEventType.PasskeyDeleted, ipAddress, userAgent,
                 requestingUserId, tenantId: userCredential?.TenantId), ct);
         await _unitOfWork.SaveChangesAsync(ct);
 

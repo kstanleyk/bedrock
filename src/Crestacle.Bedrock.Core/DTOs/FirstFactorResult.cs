@@ -13,6 +13,10 @@ public sealed record FirstFactorResult
     public bool IsLockedOut { get; init; }
     public DateTime? LockoutEnd { get; init; }
 
+    /// <summary>True when an admin has expired this account's password; the caller must reject
+    /// the login and direct the user to the password-reset flow instead of issuing tokens.</summary>
+    public bool IsPasswordExpired { get; init; }
+
     /// <summary>Populated when MFA is required; the client must exchange this for a full token pair.</summary>
     public MfaChallengeResult? Challenge { get; init; }
 
@@ -34,6 +38,9 @@ public sealed record FirstFactorResult
 
     public static FirstFactorResult Locked(Guid userId, DateTime lockoutEnd)
         => new() { Succeeded = false, UserId = userId, IsLockedOut = true, LockoutEnd = lockoutEnd };
+
+    public static FirstFactorResult PasswordExpired(Guid userId)
+        => new() { Succeeded = false, UserId = userId, IsPasswordExpired = true };
 
     public static FirstFactorResult Failed()
         => new() { Succeeded = false };

@@ -26,7 +26,7 @@ public sealed class UserPermissionRepositoryTests
     private static IPermissionCache NullCache()
     {
         var cache = Substitute.For<IPermissionCache>();
-        cache.GetAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+        cache.GetAsync(Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
              .Returns((HashSet<string>?)null);
         return cache;
     }
@@ -113,6 +113,47 @@ public sealed class UserPermissionRepositoryTests
     }
 
     [Fact]
+    public async Task GetPermissionsForUserAsync_GlobalUserRoleAssignment_StillResolvesItsPermissions()
+    {
+        // Regression: UserRepository.AddRoleAsync stamps UserRole.TenantId from the ACTING
+        // actor's context, not the target user's own tenant -- so a global (null-tenant) admin
+        // assigning a role to a tenant-scoped user produces a UserRole row with TenantId == null.
+        // The RolePermission filter below already had a `|| rp.TenantId == null` fallback for
+        // the symmetric case; the UserRole filter here did not, so such an assignment was
+        // silently accepted, audit-logged, and fired RoleAssignedEvent, but granted the target
+        // user nothing.
+        await using var ctx = BuildContext();
+
+        const string tenantId = "tenant-a";
+        var user = User.Create("identity-tenant-a-global-assignment", "user@tenant-a.test", tenantId: tenantId);
+        var role = Role.Create("TenantOwnedRole", "Tenant Owned Role", RoleType.Default, tenantId: tenantId);
+        var perm = Permission.Create(new AppPermission("Invoice", "Read", "Finance", "Read invoices"));
+
+        ctx.Users.Add(user);
+        ctx.Roles.Add(role);
+        ctx.Permissions.Add(perm);
+        ctx.UserRoles.Add(new UserRole
+        {
+            // Assigned by a global actor -- TenantId left null, unlike a tenant-scoped assignment.
+            Id = Guid.NewGuid(), UserId = user.Id, RoleId = role.Id,
+            TenantId = null, CreatedOn = DateTime.UtcNow,
+        });
+        ctx.RolePermissions.Add(new RolePermission
+        {
+            RoleId = role.Id, PermissionId = perm.Id,
+            TenantId = tenantId, CreatedOn = DateTime.UtcNow,
+        });
+        await ctx.SaveChangesAsync();
+
+        var repo = new UserPermissionRepository(ctx, NullCache(), TenantScoped(tenantId), NullLog());
+        var result = await repo.GetPermissionsForUserAsync("identity-tenant-a-global-assignment");
+
+        result.Should().ContainSingle().Which.Should().Be("Permission.Invoice.Read",
+            "a role assignment made by a global actor must still grant its permissions to the " +
+            "target tenant-scoped user");
+    }
+
+    [Fact]
     public async Task GetPermissionsForUserAsync_ReturnsEmpty_ForUnknownUser()
     {
         await using var ctx = BuildContext();
@@ -129,7 +170,7 @@ public sealed class UserPermissionRepositoryTests
         var cachedPerms = new HashSet<string> { "Permission.Invoice.Read" };
 
         var cache = Substitute.For<IPermissionCache>();
-        cache.GetAsync("identity-cached", Arg.Any<CancellationToken>())
+        cache.GetAsync("identity-cached", Arg.Any<string?>(), Arg.Any<CancellationToken>())
              .Returns(cachedPerms);
 
         // Empty DB — if the cache is bypassed the result would be empty.
@@ -139,7 +180,7 @@ public sealed class UserPermissionRepositoryTests
         var result = await repo.GetPermissionsForUserAsync("identity-cached");
 
         result.Should().BeEquivalentTo(cachedPerms);
-        await cache.Received(1).GetAsync("identity-cached", Arg.Any<CancellationToken>());
-        await cache.DidNotReceive().SetAsync(Arg.Any<string>(), Arg.Any<HashSet<string>>(), Arg.Any<CancellationToken>());
+        await cache.Received(1).GetAsync("identity-cached", Arg.Any<string?>(), Arg.Any<CancellationToken>());
+        await cache.DidNotReceive().SetAsync(Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<HashSet<string>>(), Arg.Any<CancellationToken>());
     }
 }

@@ -58,7 +58,7 @@ Provides `RedisBedrockCache`, a distributed `IBedrockCache` implementation backe
 
 ### Crestacle.Bedrock.HaveIBeenPwned
 
-Provides an `IPasswordValidator` implementation that checks passwords against the Have I Been Pwned k-anonymity API. Registered with `.AddHaveIBeenPwnedPasswordValidator()` alongside the built-in validators.
+Provides an `IPasswordValidator` implementation that checks passwords against the Have I Been Pwned k-anonymity API. Registered with `.WithHaveIBeenPwnedPasswordValidator()` alongside the built-in validators.
 
 ### Crestacle.Bedrock.Sentinel
 

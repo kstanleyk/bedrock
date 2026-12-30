@@ -29,4 +29,17 @@ public sealed class Permission : Entity<string>
             IsBasic     = appPermission.IsBasic,
             CreatedOn   = DateTime.UtcNow,
         };
+
+    /// <summary>
+    /// Updates this permission's display metadata (Group/Description/IsBasic) from a redeployed
+    /// app's definition. Feature/Action are deliberately untouched -- they derive this row's Id
+    /// (see <see cref="Create"/>/<see cref="AppPermission.NameFor"/>), so a row matched by Id
+    /// already has the same Feature/Action by construction.
+    /// </summary>
+    public void UpdateMetadata(AppPermission appPermission)
+    {
+        Group       = appPermission.Group;
+        Description = appPermission.Description;
+        IsBasic     = appPermission.IsBasic;
+    }
 }

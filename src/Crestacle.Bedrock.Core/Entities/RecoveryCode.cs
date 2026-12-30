@@ -21,6 +21,15 @@ public sealed class RecoveryCode
 
     public string? TenantId { get; private set; }
 
+    /// <summary>
+    /// Optimistic concurrency token. Without this, two concurrent requests presenting the same
+    /// recovery code can both load the record, both pass <see cref="IsAvailable"/>, both call
+    /// <see cref="MarkUsed"/>, and both save successfully -- letting a single backup code
+    /// authorize two independent sessions. Same TOCTOU shape <see cref="StepUpChallenge"/>
+    /// was already given a <c>RowVersion</c> for.
+    /// </summary>
+    public byte[]? RowVersion { get; private set; }
+
     // -------------------------------------------------------------------------
     // Factory
     // -------------------------------------------------------------------------

@@ -7,7 +7,7 @@ namespace Crestacle.Sentinel.AspNetCore.BackgroundServices;
 
 /// <summary>
 /// Background service that periodically marks expired PendingAssignments
-/// as <see cref="Core.Enums.AssignmentStatus.Expired"/>.
+/// as <see cref="Core.Enums.AssignmentStatus.Expired"/>, and expired UserRoles as removed.
 /// Runs once on startup and then every hour.
 /// </summary>
 internal sealed class SentinelExpiryService(
@@ -30,8 +30,11 @@ internal sealed class SentinelExpiryService(
         try
         {
             using var scope = scopeFactory.CreateScope();
-            var repo = scope.ServiceProvider.GetRequiredService<IPendingAssignmentRepository>();
-            await repo.MarkExpiredBatchAsync(ct);
+            var pendingAssignments = scope.ServiceProvider.GetRequiredService<IPendingAssignmentRepository>();
+            await pendingAssignments.MarkExpiredBatchAsync(ct);
+
+            var users = scope.ServiceProvider.GetRequiredService<IUserRepository>();
+            await users.MarkExpiredRolesBatchAsync(ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

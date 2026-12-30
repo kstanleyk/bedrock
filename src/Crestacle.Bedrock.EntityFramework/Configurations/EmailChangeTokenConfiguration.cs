@@ -21,6 +21,10 @@ internal sealed class EmailChangeTokenConfiguration : IEntityTypeConfiguration<E
         builder.Property(e => e.UsedAt).HasColumnName("used_at");
         builder.Property(e => e.TenantId).HasColumnName("tenant_id").HasMaxLength(64);
 
+        builder.Property(e => e.RowVersion)
+            .HasColumnName("row_version")
+            .IsRowVersion();
+
         builder.HasIndex(e => e.TokenHash)
             .IsUnique()
             .HasDatabaseName("uq_email_change_tokens_hash");

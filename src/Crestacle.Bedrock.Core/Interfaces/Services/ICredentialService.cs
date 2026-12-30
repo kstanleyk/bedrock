@@ -1,6 +1,7 @@
 using Crestacle.Bedrock.Core.DTOs;
 using Crestacle.Bedrock.Core.Enumerations;
 using Crestacle.Bedrock.Core.Exceptions;
+using Crestacle.Bedrock.Core.Interfaces;
 
 namespace Crestacle.Bedrock.Core.Interfaces.Services;
 
@@ -18,7 +19,19 @@ public interface ICredentialService
     /// <param name="userId">The application-assigned user identifier.</param>
     /// <param name="email">The user's email address; must be unique across the tenant.</param>
     /// <param name="password">The plaintext password; validated against configured complexity rules before hashing.</param>
-    /// <param name="tenantId">Optional tenant identifier for multi-tenant deployments.</param>
+    /// <param name="tenantId">
+    /// Explicit tenant identifier. When <see langword="null"/> (the default), falls back to the
+    /// ambient <c>ITenantContext</c>'s current tenant, if one is registered -- pass this
+    /// explicitly only when the correct tenant is NOT the ambient one (e.g. invitation
+    /// acceptance, where the new user's tenant is the invitation's own stamped tenant, not
+    /// whatever the unauthenticated acceptor's request happens to resolve to).
+    /// </param>
+    /// <param name="phoneNumber">
+    /// Optional E.164 phone number. When supplied, a <see cref="OtpPurpose.PhoneVerification"/>
+    /// OTP is generated and sent via <see cref="ISmsSender"/> in the same call, mirroring the
+    /// email-verification token issued below — verify it with <see cref="VerifyPhoneAsync"/>.
+    /// When <see langword="null"/> (the default), no phone is stored and no OTP is sent.
+    /// </param>
     /// <param name="sendVerificationEmail">
     /// When <see langword="false"/>, skips creating an <c>EmailVerificationToken</c> and sending
     /// the verification email entirely — for callers (e.g. invitation acceptance) that will
@@ -28,7 +41,7 @@ public interface ICredentialService
     /// <param name="ct">Cancellation token.</param>
     /// <exception cref="BedrockValidationException">Thrown when the email is already registered or the password fails complexity validation.</exception>
     Task RegisterAsync(
-        Guid userId, string email, string password, string? tenantId = null,
+        Guid userId, string email, string password, string? tenantId = null, string? phoneNumber = null,
         bool sendVerificationEmail = true, CancellationToken ct = default);
 
     /// <summary>Activates an email address using the verification token sent during registration.</summary>
@@ -36,6 +49,19 @@ public interface ICredentialService
     /// <param name="ct">Cancellation token.</param>
     /// <exception cref="BedrockValidationException">Thrown when the token is invalid, already used, or expired.</exception>
     Task ConfirmEmailAsync(string rawToken, CancellationToken ct = default);
+
+    /// <summary>
+    /// Confirms a phone number using the OTP code sent during registration. Deliberately keyed
+    /// by <paramref name="email"/> rather than a raw user id — the caller (a not-yet-authenticated
+    /// registrant) never learns Bedrock's internal user id, since <c>Register</c> returns no
+    /// body; email is already this library's own unique registration key.
+    /// </summary>
+    /// <param name="email">The email address the account was registered with.</param>
+    /// <param name="code">The plaintext OTP code delivered by SMS.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The verified account's user id, so the caller can proceed (e.g. provisioning an authorization-side user record) without a second lookup.</returns>
+    /// <exception cref="BedrockValidationException">Thrown when the email is unknown, no phone number is on file, or the code is invalid/expired.</exception>
+    Task<Guid> VerifyPhoneAsync(string email, string code, CancellationToken ct = default);
 
     /// <summary>Re-sends the email verification message for an unconfirmed account.</summary>
     /// <param name="email">The email address of the unconfirmed account.</param>
@@ -76,6 +102,17 @@ public interface ICredentialService
     /// <param name="ct">Cancellation token.</param>
     /// <exception cref="BedrockValidationException">Thrown when the current password is incorrect, the account is locked, or the new password fails validation.</exception>
     Task ChangePasswordAsync(Guid userId, string currentPassword, string newPassword, string byIp, CancellationToken ct = default);
+
+    /// <summary>
+    /// Verifies that <paramref name="password"/> is the user's current password, without
+    /// changing anything. Used to gate destructive self-service actions (e.g. account deletion)
+    /// that have no password field of their own to validate against.
+    /// </summary>
+    /// <param name="userId">The ID of the user to verify against.</param>
+    /// <param name="password">The plaintext password to verify.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <exception cref="BedrockValidationException">Thrown when the password is incorrect or the user does not exist.</exception>
+    Task VerifyCurrentPasswordAsync(Guid userId, string password, CancellationToken ct = default);
 
     /// <summary>Initiates a password reset by sending a reset-link email if the address is registered.</summary>
     /// <remarks>Always completes without error regardless of whether the email is known, to prevent user enumeration.</remarks>
@@ -143,28 +180,39 @@ public interface ICredentialService
     /// <summary>Confirms TOTP setup with the user's first code, activates MFA, and returns one-time recovery codes.</summary>
     /// <param name="userId">The user confirming TOTP enrollment.</param>
     /// <param name="code">The first 6-digit TOTP code from the authenticator app.</param>
+    /// <param name="ipAddress">The requesting IP address, recorded on the audit entry.</param>
+    /// <param name="userAgent">The User-Agent header of the request, recorded on the audit entry.</param>
     /// <param name="ct">Cancellation token.</param>
     /// <returns>A <see cref="RecoveryCodesResult"/> containing the plaintext recovery codes to display once.</returns>
     /// <exception cref="BedrockValidationException">Thrown when the TOTP code does not match the stored secret.</exception>
-    Task<RecoveryCodesResult> ConfirmTotpAsync(Guid userId, string code, CancellationToken ct = default);
+    Task<RecoveryCodesResult> ConfirmTotpAsync(
+        Guid userId, string code, string ipAddress, string userAgent, CancellationToken ct = default);
 
     /// <summary>Activates email or SMS OTP as the MFA method and returns one-time recovery codes.</summary>
     /// <param name="userId">The user enrolling OTP-based MFA.</param>
     /// <param name="method">The OTP delivery method: <see cref="MfaMethod.EmailOtp"/> or <see cref="MfaMethod.SmsOtp"/>.</param>
+    /// <param name="ipAddress">The requesting IP address, recorded on the audit entry.</param>
+    /// <param name="userAgent">The User-Agent header of the request, recorded on the audit entry.</param>
     /// <param name="ct">Cancellation token.</param>
     /// <returns>A <see cref="RecoveryCodesResult"/> containing the plaintext recovery codes to display once.</returns>
-    Task<RecoveryCodesResult> SetupOtpAsync(Guid userId, MfaMethod method, CancellationToken ct = default);
+    Task<RecoveryCodesResult> SetupOtpAsync(
+        Guid userId, MfaMethod method, string ipAddress, string userAgent, CancellationToken ct = default);
 
     /// <summary>Regenerates backup recovery codes, invalidating any previously issued codes.</summary>
     /// <param name="userId">The user requesting new recovery codes.</param>
+    /// <param name="ipAddress">The requesting IP address, recorded on the audit entry.</param>
+    /// <param name="userAgent">The User-Agent header of the request, recorded on the audit entry.</param>
     /// <param name="ct">Cancellation token.</param>
     /// <returns>A <see cref="RecoveryCodesResult"/> containing the new plaintext recovery codes to display once.</returns>
-    Task<RecoveryCodesResult> RegenerateRecoveryCodesAsync(Guid userId, CancellationToken ct = default);
+    Task<RecoveryCodesResult> RegenerateRecoveryCodesAsync(
+        Guid userId, string ipAddress, string userAgent, CancellationToken ct = default);
 
     /// <summary>Disables MFA for the user and invalidates all recovery codes.</summary>
     /// <param name="userId">The user disabling MFA.</param>
+    /// <param name="ipAddress">The requesting IP address, recorded on the audit entry.</param>
+    /// <param name="userAgent">The User-Agent header of the request, recorded on the audit entry.</param>
     /// <param name="ct">Cancellation token.</param>
-    Task DisableMfaAsync(Guid userId, CancellationToken ct = default);
+    Task DisableMfaAsync(Guid userId, string ipAddress, string userAgent, CancellationToken ct = default);
 
     /// <summary>Returns how many unused recovery codes the user has remaining.</summary>
     /// <param name="userId">The user to query.</param>
@@ -212,6 +260,44 @@ public interface ICredentialService
     /// an immutable audit entry. Audit rows are intentionally retained as the security record.
     /// </summary>
     /// <param name="userId">The user whose credential should be anonymized.</param>
+    /// <param name="ipAddress">
+    /// The caller's IP, or the conventional literal <c>"admin"</c> for an admin-triggered erasure
+    /// (matching every <c>BedrockAdminService</c> action's own convention) -- without a real
+    /// caller distinguishing value, this is the one destructive admin-reachable action whose
+    /// audit trail couldn't answer "who did this," unlike every sibling admin action.
+    /// </param>
+    /// <param name="adminId">
+    /// The acting admin's id when this erasure was admin-triggered, or <see langword="null"/>
+    /// for a self-service "delete my account" request. Recorded as the audit entry's metadata,
+    /// mirroring <c>BedrockAdminService</c>'s own <c>metadata: adminId.ToString()</c> convention.
+    /// </param>
     /// <param name="ct">Cancellation token.</param>
-    Task AnonymizeAsync(Guid userId, CancellationToken ct = default);
+    Task AnonymizeAsync(Guid userId, string ipAddress, string? adminId = null, CancellationToken ct = default);
+
+    // -------------------------------------------------------------------------
+    // Impersonation
+    // -------------------------------------------------------------------------
+
+    /// <summary>
+    /// Issues a short-lived access token for <paramref name="targetUserId"/>'s own identity
+    /// (tenant, roles, claims -- never the admin's) for a read-only, audited support session.
+    /// No session/challenge state is created or tracked -- this mints a token, it does not open
+    /// a "sudo shell"; there is no corresponding "end impersonation" call because there is
+    /// nothing server-side left open to close.
+    /// </summary>
+    /// <param name="adminUserId">The acting admin's own id -- recorded as the audit entry's
+    /// metadata and embedded in the issued token as the <c>impersonated_by</c> claim, mirroring
+    /// <see cref="AnonymizeAsync"/>'s own "which admin did this" convention.</param>
+    /// <param name="targetUserId">The user being impersonated.</param>
+    /// <param name="ipAddress">The acting admin's own IP, for the audit entry.</param>
+    /// <param name="userAgent">The acting admin's own user agent, for the audit entry.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>
+    /// An <see cref="AccessTokenDescriptor"/> for the target's own identity, with an additional
+    /// <c>is_impersonation=true</c> claim the consuming application's own authorization layer
+    /// can use to enforce read-only (Bedrock itself has no concept of read-only vs. write
+    /// actions to enforce that distinction).
+    /// </returns>
+    Task<AccessTokenDescriptor> ImpersonateAsync(
+        Guid adminUserId, Guid targetUserId, string ipAddress, string userAgent, CancellationToken ct = default);
 }

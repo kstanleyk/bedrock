@@ -82,7 +82,7 @@ public sealed class PasskeyServiceTests
             .Returns((string?)null);
 
         var svc = Build();
-        await svc.Invoking(s => s.CompleteRegistrationAsync(UserId, "{}", null))
+        await svc.Invoking(s => s.CompleteRegistrationAsync(UserId, "{}", null, "127.0.0.1", "Agent/1.0"))
             .Should().ThrowAsync<BedrockValidationException>()
             .WithMessage("*expired*");
     }
@@ -94,7 +94,7 @@ public sealed class PasskeyServiceTests
             .Returns(MakeCredentialCreateOptions().ToJson());
 
         var svc = Build();
-        await svc.Invoking(s => s.CompleteRegistrationAsync(UserId, "not-json", null))
+        await svc.Invoking(s => s.CompleteRegistrationAsync(UserId, "not-json", null, "127.0.0.1", "Agent/1.0"))
             .Should().ThrowAsync<BedrockValidationException>()
             .WithMessage("*Invalid*");
     }
@@ -104,6 +104,8 @@ public sealed class PasskeyServiceTests
     {
         _cache.GetAsync($"Bedrock:passkey-reg:{UserId}", Arg.Any<CancellationToken>())
             .Returns(MakeCredentialCreateOptions().ToJson());
+        _credentialRepo.GetByUserIdAsync(UserId, Arg.Any<CancellationToken>())
+            .Returns(UserCredential.Create(UserId, "user@example.com", "hash"));
 
         var attestationResp = new AuthenticatorAttestationRawResponse();
         var attestJson = JsonSerializer.Serialize(attestationResp);
@@ -118,7 +120,7 @@ public sealed class PasskeyServiceTests
             });
 
         var svc = Build();
-        var credential = await svc.CompleteRegistrationAsync(UserId, attestJson, "My Key");
+        var credential = await svc.CompleteRegistrationAsync(UserId, attestJson, "My Key", "127.0.0.1", "Agent/1.0");
 
         credential.UserId.Should().Be(UserId);
         credential.FriendlyName.Should().Be("My Key");
@@ -127,6 +129,37 @@ public sealed class PasskeyServiceTests
             Arg.Is<AuditEntry>(a => a.EventType == AuditEventType.PasskeyRegistered),
             Arg.Any<CancellationToken>());
         await _unitOfWork.Received(1).SaveChangesAsync(Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task CompleteRegistration_SuspendedAccount_ThrowsAccountLockedAndDoesNotPersist()
+    {
+        // Regression: CompleteRegistrationAsync never checked IsLockedOut()/IsSuspended at all,
+        // unlike CompleteAuthenticationAsync -- a locked-out or suspended account could still
+        // register a brand-new passkey credential, adding a fresh authentication method for an
+        // account that's supposed to be locked out of authenticating at all.
+        _cache.GetAsync($"Bedrock:passkey-reg:{UserId}", Arg.Any<CancellationToken>())
+            .Returns(MakeCredentialCreateOptions().ToJson());
+        var suspended = UserCredential.Create(UserId, "suspended@example.com", "hash");
+        suspended.Suspend();
+        _credentialRepo.GetByUserIdAsync(UserId, Arg.Any<CancellationToken>()).Returns(suspended);
+
+        _fido2.MakeNewCredentialAsync(Arg.Any<MakeNewCredentialParams>(), Arg.Any<CancellationToken>())
+            .Returns(new RegisteredPublicKeyCredential
+            {
+                Id = FakeCredId,
+                PublicKey = FakePubKey,
+                SignCount = 1,
+                IsBackedUp = false
+            });
+
+        var attestJson = JsonSerializer.Serialize(new AuthenticatorAttestationRawResponse());
+
+        var svc = Build();
+        var act = async () => await svc.CompleteRegistrationAsync(UserId, attestJson, "My Key", "127.0.0.1", "Agent/1.0");
+
+        await act.Should().ThrowAsync<BedrockAccountLockedException>();
+        await _passkeyRepo.DidNotReceive().AddAsync(Arg.Any<PasskeyCredential>(), Arg.Any<CancellationToken>());
     }
 
     // -------------------------------------------------------------------------
@@ -329,7 +362,7 @@ public sealed class PasskeyServiceTests
             .Returns((PasskeyCredential?)null);
 
         var svc = Build();
-        await svc.Invoking(s => s.DeletePasskeyAsync(Guid.NewGuid(), UserId))
+        await svc.Invoking(s => s.DeletePasskeyAsync(Guid.NewGuid(), UserId, "127.0.0.1", "Agent/1.0"))
             .Should().ThrowAsync<BedrockValidationException>();
     }
 
@@ -340,7 +373,7 @@ public sealed class PasskeyServiceTests
         _passkeyRepo.GetByIdAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>()).Returns(cred);
 
         var svc = Build();
-        await svc.Invoking(s => s.DeletePasskeyAsync(cred.Id, UserId))
+        await svc.Invoking(s => s.DeletePasskeyAsync(cred.Id, UserId, "127.0.0.1", "Agent/1.0"))
             .Should().ThrowAsync<BedrockValidationException>();
     }
 
@@ -353,7 +386,7 @@ public sealed class PasskeyServiceTests
             .Returns(UserCredential.Create(UserId, "user@example.com", "hash"));
 
         var svc = Build();
-        await svc.DeletePasskeyAsync(cred.Id, UserId);
+        await svc.DeletePasskeyAsync(cred.Id, UserId, "127.0.0.1", "Agent/1.0");
 
         await _passkeyRepo.Received(1).DeleteAsync(cred, Arg.Any<CancellationToken>());
         await _auditRepo.Received(1).AddAsync(

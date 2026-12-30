@@ -32,11 +32,41 @@ public sealed class StepUpAttemptLimiter
     public async Task<bool> RecordFailureAndCheckAsync(Guid challengeId, CancellationToken ct = default)
     {
         var key = $"{KeyPrefix}{challengeId}";
-        var raw = await _cache.GetAsync(key, ct);
-        var count = (raw is null ? 0 : int.Parse(raw)) + 1;
 
-        await _cache.SetAsync(key, count.ToString(), _options.TokenExpiry.StepUpToken, ct);
+        // The read-then-write below is not atomic on its own -- N concurrent guesses against
+        // the SAME challenge (an attacker firing them in parallel rather than sequentially,
+        // exactly the scenario this limiter exists to throttle) can all read the same stale
+        // count before any of them writes back the incremented value, letting the real attempt
+        // total run far past MaxStepUpVerifyAttempts before this ever reports "exceeded".
+        // TryAcquireLockAsync/ReleaseLockAsync (the same primitive RefreshTokenService.IssueAsync
+        // already uses) makes the whole read-increment-write sequence atomic across callers.
+        var lockKey = $"Bedrock:stepup-attempt-lock:{challengeId}";
+        var lockAcquired = false;
+        for (var attempt = 0; attempt < 20 && !lockAcquired; attempt++)
+        {
+            lockAcquired = await _cache.TryAcquireLockAsync(lockKey, TimeSpan.FromSeconds(5), ct);
+            if (!lockAcquired)
+                await Task.Delay(25, ct);
+        }
 
-        return count > _options.Lockout.MaxStepUpVerifyAttempts;
+        // Fail closed, not open: if the lock can never be acquired (another guess against this
+        // exact challenge is permanently stuck mid-update), treat it as exceeded rather than
+        // letting this attempt go uncounted.
+        if (!lockAcquired)
+            return true;
+
+        try
+        {
+            var raw = await _cache.GetAsync(key, ct);
+            var count = (raw is null ? 0 : int.Parse(raw)) + 1;
+
+            await _cache.SetAsync(key, count.ToString(), _options.TokenExpiry.StepUpToken, ct);
+
+            return count > _options.Lockout.MaxStepUpVerifyAttempts;
+        }
+        finally
+        {
+            await _cache.ReleaseLockAsync(lockKey, ct);
+        }
     }
 }

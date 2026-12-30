@@ -107,16 +107,18 @@ public sealed class MemoryBedrockCacheTests : IDisposable
     }
 
     [Fact]
-    public async Task TryAcquireLockAsync_ConcurrentCallersSharingTheUnderlyingCache_ExactlyOneWins()
+    public async Task TryAcquireLockAsync_ConcurrentCallersOnSeparateInstancesSharingTheUnderlyingCache_ExactlyOneWins()
     {
-        // Simulates what AddSingleton (correct) vs AddScoped (the bug fixed in
-        // BedrockEntityFrameworkServiceCollectionExtensions) actually differ on: two
-        // MemoryBedrockCache INSTANCES sharing the same underlying IMemoryCache (as every
-        // instance always does, singleton or not), racing for the same lock key. The NX-gate
-        // guarantee (_cache.TryGetValue + _cache.Set) is atomic because both calls go through
-        // the shared IMemoryCache, independent of which MemoryBedrockCache instance calls it --
-        // this proves the underlying store-level atomicity; the DI lifetime bug this regression
-        // guards is a SEPARATE concern, covered by BedrockCacheRegistrationTests.
+        // Regression: this test used to construct two separate MemoryBedrockCache instances and
+        // assert the NX-gate was atomic across them "independent of which instance calls it" --
+        // that claim was FALSE when it was written (the lock gate was a per-INSTANCE object, so
+        // two instances raced with no mutual exclusion at all between them), making this test
+        // flaky (~50% failure rate) rather than reliably red. The underlying IMemoryCache is
+        // normally itself a singleton, so two MemoryBedrockCache instances wrapping it already
+        // share the same NX-store -- the lock gate is now `static` specifically so this claim
+        // is actually true, closing the gap regardless of how many instances get constructed
+        // (production is additionally protected by the enforced AddSingleton<IBedrockCache,
+        // MemoryBedrockCache>() registration, covered separately by BedrockCacheRegistrationTests).
         var second = new MemoryBedrockCache(_memoryCache);
 
         var results = await Task.WhenAll(

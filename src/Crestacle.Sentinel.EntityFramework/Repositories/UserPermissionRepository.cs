@@ -13,7 +13,9 @@ internal sealed class UserPermissionRepository(
 {
     public async Task<HashSet<string>> GetPermissionsForUserAsync(string identityId, CancellationToken ct = default)
     {
-        var cached = await cache.GetAsync(identityId, ct);
+        var tenantId = tenantContext.TenantId;
+
+        var cached = await cache.GetAsync(identityId, tenantId, ct);
         if (cached is not null)
         {
             logger.LogDebug("Permission cache hit for {IdentityId} ({Count} permissions).", identityId, cached.Count);
@@ -22,7 +24,6 @@ internal sealed class UserPermissionRepository(
 
         logger.LogDebug("Permission cache miss for {IdentityId} — loading from database.", identityId);
 
-        var tenantId = tenantContext.TenantId;
         var now      = DateTime.UtcNow;
 
         var userId = await context.Users
@@ -34,12 +35,18 @@ internal sealed class UserPermissionRepository(
         if (userId == default)
             return [];
 
-        // Collect directly-assigned active role IDs.
+        // Collect directly-assigned active role IDs. A UserRole row can itself be global
+        // (TenantId == null) when a global/super-admin actor assigned the role to a tenant-
+        // scoped user (UserRepository.AddRoleAsync stamps TenantId from the ACTOR's context, not
+        // the target user's) -- the trailing `|| ur.TenantId == null` mirrors the same fallback
+        // already applied to the RolePermission filter below; without it, such an assignment is
+        // silently accepted, audit-logged, and fires RoleAssignedEvent, but grants the target
+        // user nothing.
         var directRoleIds = await context.UserRoles
             .Where(ur => ur.UserId    == userId
                       && ur.RemovedOn == null
                       && (ur.ExpiresOn == null || ur.ExpiresOn > now)
-                      && (tenantId    == null  || ur.TenantId  == tenantId))
+                      && (tenantId    == null  || ur.TenantId  == tenantId || ur.TenantId == null))
             .Select(ur => ur.RoleId)
             .ToListAsync(ct);
 
@@ -62,7 +69,7 @@ internal sealed class UserPermissionRepository(
 
         var result = permissions.ToHashSet();
         logger.LogDebug("Loaded {Count} permissions for {IdentityId} — storing in cache.", result.Count, identityId);
-        await cache.SetAsync(identityId, result, ct);
+        await cache.SetAsync(identityId, tenantId, result, ct);
         return result;
     }
 

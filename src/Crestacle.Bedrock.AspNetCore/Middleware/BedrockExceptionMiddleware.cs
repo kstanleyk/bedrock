@@ -11,6 +11,17 @@ public sealed class BedrockExceptionMiddleware
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
+    /// <summary>
+    /// Ceiling applied to the <c>Retry-After</c> header for a lockout response. Admin locks use a
+    /// 100-year-out <c>LockoutEnd</c> sentinel internally (see <c>BedrockAccountLockedException</c>),
+    /// which would otherwise surface as a ~3-billion-second header value -- trivially distinguishable
+    /// from a normal timed lockout and defeating the generic user-facing message's intent. Any real
+    /// timed lockout is capped well under this by <c>LockoutOptions.ProgressiveMaxDuration</c>'s own
+    /// 24-hour default, so clamping here costs nothing for a legitimate long lockout while closing
+    /// the side channel for admin locks.
+    /// </summary>
+    private const int MaxRetryAfterSeconds = 86_400;
+
     private readonly RequestDelegate _next;
     private readonly ILogger<BedrockExceptionMiddleware> _logger;
 
@@ -45,7 +56,7 @@ public sealed class BedrockExceptionMiddleware
         catch (BedrockAccountLockedException ex)
         {
             BedrockTelemetry.AccountLockouts.Add(1);
-            var retryAfter = Math.Max(0, (int)(ex.LockoutEnd - DateTime.UtcNow).TotalSeconds);
+            var retryAfter = Math.Clamp((int)(ex.LockoutEnd - DateTime.UtcNow).TotalSeconds, 0, MaxRetryAfterSeconds);
             context.Response.Headers["Retry-After"] = retryAfter.ToString();
             await WriteAsync(context, StatusCodes.Status423Locked, ex.Code, ex.Message);
         }
@@ -60,6 +71,13 @@ public sealed class BedrockExceptionMiddleware
             BedrockTelemetry.OtpRateLimitTrips.Add(1);
             context.Response.Headers["Retry-After"] = ((int)ex.RetryAfter.TotalSeconds).ToString();
             await WriteAsync(context, StatusCodes.Status429TooManyRequests, ex.Code, ex.Message);
+        }
+        catch (BedrockCacheUnavailableException ex)
+        {
+            // A distributed cache outage is a transient infrastructure failure, not a bad
+            // request from the caller -- 503, not the generic BedrockException fallback's 400.
+            _logger.LogError(ex, "Cache backing store unavailable. TraceIdentifier: {TraceIdentifier}", context.TraceIdentifier);
+            await WriteAsync(context, StatusCodes.Status503ServiceUnavailable, ex.Code, ex.Message);
         }
         catch (BedrockException bex)
         {

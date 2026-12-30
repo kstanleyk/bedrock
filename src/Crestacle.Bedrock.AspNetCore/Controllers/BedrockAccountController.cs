@@ -26,12 +26,22 @@ public sealed class BedrockAccountController : ControllerBase
         _externalLogin = externalLogin;
     }
 
+    /// <summary>
+    /// Permanently deletes (anonymizes) the authenticated user's own account. Requires current-
+    /// password confirmation for every account, and additionally a fresh step-up challenge for
+    /// MFA-enabled accounts — previously reachable with nothing but a valid access token.
+    /// </summary>
     [HttpDelete("")]
     [Authorize(Policy = BedrockPolicyNames.Default)]
-    public async Task<ActionResult<BedrockResponse>> DeleteAccount(CancellationToken ct)
+    [RequiresStepUpIfMfaEnabled]
+    public async Task<ActionResult<BedrockResponse>> DeleteAccount(
+        [FromBody] DeleteAccountRequest request,
+        CancellationToken ct)
     {
         var userId = Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
-        await _credentials.AnonymizeAsync(userId, ct);
+        var ip = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        await _credentials.VerifyCurrentPasswordAsync(userId, request.CurrentPassword, ct);
+        await _credentials.AnonymizeAsync(userId, ip, ct: ct);
         return Ok(BedrockResponse.Ok());
     }
 
@@ -136,7 +146,14 @@ public sealed class BedrockAdminController : ControllerBase
     [HttpDelete("users/{userId:guid}/anonymize")]
     public async Task<ActionResult<BedrockResponse>> AnonymizeUser(Guid userId, CancellationToken ct)
     {
-        await _credentials.AnonymizeAsync(userId, ct);
+        var adminId = Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
+        // Real caller IP, not the "admin" literal convention other admin actions use -- for the
+        // single most destructive, irreversible action in this library (GDPR/CCPA erasure), a
+        // meaningless IP field defeats its own forensic purpose. The acting admin's identity is
+        // still separately recorded via the adminId metadata below, so this doesn't lose that
+        // signal, only adds the IP this action's own audit entry was otherwise missing.
+        var ip = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        await _credentials.AnonymizeAsync(userId, ip, adminId.ToString(), ct);
         return Ok(BedrockResponse.Ok());
     }
 

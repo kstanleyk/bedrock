@@ -14,20 +14,38 @@ public sealed class BedrockAccountLockedException : BedrockException
 
     /// <summary>
     /// True when the lockout was set by an administrator (<see cref="Entities.UserCredential.AdminLock"/>)
-    /// rather than the automatic timed lockout. The message is generic in that case — admin locks use a
-    /// 100-year-out <see cref="LockoutEnd"/> sentinel purely to keep <c>IsLockedOut()</c> true
-    /// indefinitely, and that raw far-future date must never be interpolated into a user-facing message.
+    /// rather than the automatic timed lockout. Exposed for callers that need to distinguish the
+    /// two server-side (e.g. logging/metrics) — <c>Message</c> is deliberately identical either
+    /// way (see the constructor's remarks) and must never be used to make that distinction
+    /// visible to the caller.
     /// </summary>
     public bool IsAdminLocked { get; }
 
+    /// <remarks>
+    /// The message is the same generic text regardless of <see cref="IsAdminLocked"/>, and never
+    /// interpolates <see cref="LockoutEnd"/> -- originally it did for a timed lockout (while still
+    /// hiding admin locks' 100-year-out sentinel), but that let a caller trivially distinguish an
+    /// admin lock from a timed one by the response body alone, with no timing analysis needed,
+    /// directly undermining the <c>Retry-After</c> header's own cap on the same distinction (see
+    /// <c>BedrockExceptionMiddleware.MaxRetryAfterSeconds</c>). A caller that wants an approximate
+    /// wait time for a genuine timed lockout should use the (also capped) <c>Retry-After</c> header.
+    /// </remarks>
     public BedrockAccountLockedException(DateTime lockoutEnd, bool isAdminLocked = false)
-        : base(
-            isAdminLocked
-                ? "Your account has been locked by an administrator. Contact support."
-                : $"Account is locked until {lockoutEnd:O}.",
-            BedrockErrorCodes.AccountLocked)
+        : base("Account is locked.", BedrockErrorCodes.AccountLocked)
     {
         LockoutEnd = lockoutEnd;
         IsAdminLocked = isAdminLocked;
     }
+
+    /// <summary>
+    /// Constructs the exception for a suspended/anonymized account (<see cref="Entities.UserCredential.IsSuspended"/>)
+    /// rather than a timed/admin lockout -- same generic message and <see cref="IsAdminLocked"/>
+    /// treatment (so a caller can't distinguish "locked" from "suspended" either, for the same
+    /// reason it can't distinguish admin-locked from timed-locked), using the same 100-year-out
+    /// sentinel convention as <see cref="Entities.UserCredential.AdminLock"/> so every caller that
+    /// already knows how to handle an admin lock (cap <c>Retry-After</c>, never surface the raw
+    /// date) handles this identically with no separate branch.
+    /// </summary>
+    public static BedrockAccountLockedException ForSuspendedAccount()
+        => new(DateTime.UtcNow.AddYears(100), isAdminLocked: true);
 }

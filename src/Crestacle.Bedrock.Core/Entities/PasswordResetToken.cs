@@ -22,6 +22,15 @@ public sealed class PasswordResetToken
     public string? TenantId { get; private set; }
     public DateTime CreatedAt { get; private set; }
 
+    /// <summary>
+    /// Optimistic concurrency token. Without this, two concurrent requests presenting the same
+    /// reset token can both load the record, both pass <see cref="IsValid"/>, both call
+    /// <see cref="MarkUsed"/>, and both save successfully -- letting a single reset token
+    /// authorize two independent password resets. Same TOCTOU shape <see cref="StepUpChallenge"/>
+    /// was already given a <c>RowVersion</c> for.
+    /// </summary>
+    public byte[]? RowVersion { get; private set; }
+
     // -------------------------------------------------------------------------
     // Factory
     // -------------------------------------------------------------------------

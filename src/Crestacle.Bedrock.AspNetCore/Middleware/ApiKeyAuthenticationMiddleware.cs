@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
+using Crestacle.Bedrock.Core.Enumerations;
 using Crestacle.Bedrock.Core.Interfaces.Repositories;
 using Crestacle.Bedrock.Core.Interfaces.Services;
 using Microsoft.AspNetCore.Http;
@@ -61,7 +62,26 @@ public sealed class ApiKeyAuthenticationMiddleware
         }
 
         var credential = await credentialRepo.GetByUserIdAsync(apiKey.UserId, context.RequestAborted);
-        var email = credential?.Email ?? string.Empty;
+
+        // A locked account must not keep authenticating via an API key issued before the lock --
+        // otherwise an admin lock (or a self-triggered lockout) has no effect on this auth path at
+        // all. The Suspended check additionally catches anonymized accounts: AnonymizeAsync
+        // (GDPR/CCPA erasure) and Suspend() both set Status = Suspended and revoke refresh tokens,
+        // but previously never touched API keys at all -- credential.Status was otherwise
+        // write-only dead state nothing ever read, so a key issued before erasure kept
+        // authenticating indefinitely (ApiKey has no default expiry) for an account whose other
+        // credentials were just scrubbed. Checking only for Suspended specifically (not e.g.
+        // `!= Active`) is deliberate: LoginFirstFactorAsync itself never gates on
+        // EmailConfirmed/Status, so a PendingVerification account's own API key already works
+        // today via the login path -- this fix closes the Anonymize/Suspend gap without changing
+        // that separate, pre-existing behavior.
+        if (credential is null || credential.IsLockedOut() || credential.Status == AccountStatus.Suspended)
+        {
+            await _next(context);
+            return;
+        }
+
+        var email = credential.Email;
 
         var extraClaims = await enricher.EnrichAsync(apiKey.UserId, context.RequestAborted);
 

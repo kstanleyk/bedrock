@@ -21,6 +21,10 @@ internal sealed class MagicLinkTokenConfiguration : IEntityTypeConfiguration<Mag
         builder.Property(e => e.IpAddress).HasColumnName("ip_address").HasMaxLength(64);
         builder.Property(e => e.TenantId).HasColumnName("tenant_id").HasMaxLength(64);
 
+        builder.Property(e => e.RowVersion)
+            .HasColumnName("row_version")
+            .IsRowVersion();
+
         builder.HasIndex(e => e.TokenHash)
             .IsUnique()
             .HasDatabaseName("uq_magic_link_tokens_hash");

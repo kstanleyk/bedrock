@@ -8,6 +8,7 @@ public enum AuditEventType
     AccountLocked,
     AccountUnlocked,
     EmailVerified,
+    PhoneVerified,
     PasswordChanged,
     PasswordReset,
     PasswordResetRequested,
@@ -44,5 +45,7 @@ public enum AuditEventType
     InvitationCreated,
     InvitationAccepted,
     ApiKeyCreated,
-    ApiKeyRevoked
+    ApiKeyRevoked,
+    LoginBlockedPasswordExpired,
+    ImpersonationStarted
 }

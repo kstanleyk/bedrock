@@ -7,10 +7,13 @@ namespace Crestacle.Bedrock.Core.Options;
 /// for the specified duration, eliminating one application DB round-trip per token refresh.
 /// </summary>
 /// <remarks>
-/// The cache is keyed per-user (<c>Bedrock:claims:{userId}</c> and
-/// <c>Bedrock:roles:{userId}</c>). When a distributed cache (Redis) is configured, the
-/// cached data is shared across all pods. Invalidate early by calling
-/// <c>IBedrockCache.RemoveAsync("Bedrock:claims:{userId}")</c> after a role change.
+/// The cache is keyed per-(tenant, user) (<c>Bedrock:claims:{tenantId}:{userId}</c> and
+/// <c>Bedrock:roles:{tenantId}:{userId}</c>) -- tenant is included because the registered
+/// <c>IBedrockClaimsEnricher</c> may itself resolve against the ambient tenant (e.g. Sentinel's
+/// enrichers do), and an identity can legitimately hold different roles/permissions per tenant.
+/// When a distributed cache (Redis) is configured, the cached data is shared across all pods.
+/// Invalidate early by calling <c>IBedrockCache.RemoveAsync</c> on the relevant key after a role
+/// change.
 /// </remarks>
 public sealed class ClaimsCacheOptions
 {

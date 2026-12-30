@@ -114,6 +114,39 @@ public sealed class MfaServiceTests : IDisposable
         result.QrUri.Should().Contain("totp-qr%40example.com");
     }
 
+    [Fact]
+    public async Task SetupTotpAsync_SuspendedAccount_ThrowsAccountLocked()
+    {
+        // Regression: none of CredentialService's MFA enrollment methods (SetupTotpAsync,
+        // ConfirmTotpAsync, SetupOtpAsync, RegenerateRecoveryCodesAsync, DisableMfaAsync) checked
+        // IsSuspended/IsLockedOut, unlike every other auth-adjacent path -- a currently-valid
+        // session on an account that just got administratively suspended could still enroll a
+        // brand-new MFA method (or, via DisableMfaAsync, strip its own MFA protection entirely).
+        var userId = await RegisterAndActivateAsync("totp-suspended@example.com");
+        _context.UserCredentials.Single(c => c.UserId == userId).Suspend();
+        await _context.SaveChangesAsync();
+
+        var act = async () => await _service.SetupTotpAsync(userId);
+        await act.Should().ThrowAsync<BedrockAccountLockedException>();
+    }
+
+    [Fact]
+    public async Task DisableMfaAsync_SuspendedAccount_ThrowsAccountLockedAndDoesNotDisableMfa()
+    {
+        var userId = await RegisterAndActivateAsync("totp-disable-suspended@example.com");
+        var setup = await _service.SetupTotpAsync(userId);
+        await _service.ConfirmTotpAsync(userId, ComputeTotp(ExtractTotpSecret(setup.QrUri)), "127.0.0.1", "Agent/1.0");
+
+        _context.UserCredentials.Single(c => c.UserId == userId).Suspend();
+        await _context.SaveChangesAsync();
+
+        var act = async () => await _service.DisableMfaAsync(userId, "127.0.0.1", "Agent/1.0");
+        await act.Should().ThrowAsync<BedrockAccountLockedException>();
+
+        _context.UserCredentials.Single(c => c.UserId == userId).MfaEnabled.Should().BeTrue(
+            "a suspended account's existing MFA protection must not be strippable via a still-valid session");
+    }
+
     // -------------------------------------------------------------------------
     // ConfirmTotpAsync
     // -------------------------------------------------------------------------
@@ -125,7 +158,7 @@ public sealed class MfaServiceTests : IDisposable
         var setup = await _service.SetupTotpAsync(userId);
         var code = ComputeTotp(ExtractTotpSecret(setup.QrUri));
 
-        var result = await _service.ConfirmTotpAsync(userId, code);
+        var result = await _service.ConfirmTotpAsync(userId, code, "127.0.0.1", "Agent/1.0");
 
         result.Codes.Should().HaveCount(5);
         result.Codes.Should().AllSatisfy(c => c.Should().HaveLength(40));
@@ -140,7 +173,7 @@ public sealed class MfaServiceTests : IDisposable
         var userId = await RegisterAndActivateAsync("totp-bad@example.com");
         await _service.SetupTotpAsync(userId);
 
-        var act = async () => await _service.ConfirmTotpAsync(userId, "000000");
+        var act = async () => await _service.ConfirmTotpAsync(userId, "000000", "127.0.0.1", "Agent/1.0");
         await act.Should().ThrowAsync<BedrockValidationException>()
             .WithMessage("*TOTP code is incorrect*");
     }
@@ -150,7 +183,7 @@ public sealed class MfaServiceTests : IDisposable
     {
         var userId = await RegisterAndActivateAsync("totp-noinit@example.com");
 
-        var act = async () => await _service.ConfirmTotpAsync(userId, "123456");
+        var act = async () => await _service.ConfirmTotpAsync(userId, "123456", "127.0.0.1", "Agent/1.0");
         await act.Should().ThrowAsync<BedrockValidationException>()
             .WithMessage("*TOTP setup has not been initiated*");
     }
@@ -164,7 +197,7 @@ public sealed class MfaServiceTests : IDisposable
     {
         var userId = await RegisterAndActivateAsync("totp-login@example.com");
         var setup = await _service.SetupTotpAsync(userId);
-        await _service.ConfirmTotpAsync(userId, ComputeTotp(ExtractTotpSecret(setup.QrUri)));
+        await _service.ConfirmTotpAsync(userId, ComputeTotp(ExtractTotpSecret(setup.QrUri)), "127.0.0.1", "Agent/1.0");
 
         var result = await _service.LoginFirstFactorAsync(
             "totp-login@example.com", ValidPassword, "127.0.0.1", "Agent/1.0", "fp1");
@@ -181,7 +214,7 @@ public sealed class MfaServiceTests : IDisposable
         var userId = await RegisterAndActivateAsync("totp-verify@example.com");
         var setup = await _service.SetupTotpAsync(userId);
         var secret = ExtractTotpSecret(setup.QrUri);
-        await _service.ConfirmTotpAsync(userId, ComputeTotp(secret));
+        await _service.ConfirmTotpAsync(userId, ComputeTotp(secret), "127.0.0.1", "Agent/1.0");
 
         var loginResult = await _service.LoginFirstFactorAsync(
             "totp-verify@example.com", ValidPassword, "127.0.0.1", "Agent/1.0", "fp1");
@@ -197,7 +230,7 @@ public sealed class MfaServiceTests : IDisposable
     {
         var userId = await RegisterAndActivateAsync("totp-wrong@example.com");
         var setup = await _service.SetupTotpAsync(userId);
-        await _service.ConfirmTotpAsync(userId, ComputeTotp(ExtractTotpSecret(setup.QrUri)));
+        await _service.ConfirmTotpAsync(userId, ComputeTotp(ExtractTotpSecret(setup.QrUri)), "127.0.0.1", "Agent/1.0");
 
         var loginResult = await _service.LoginFirstFactorAsync(
             "totp-wrong@example.com", ValidPassword, "127.0.0.1", "Agent/1.0", "fp1");
@@ -223,7 +256,7 @@ public sealed class MfaServiceTests : IDisposable
         var userId = await RegisterAndActivateAsync("totp-replay@example.com");
         var setup = await _service.SetupTotpAsync(userId);
         var secret = ExtractTotpSecret(setup.QrUri);
-        await _service.ConfirmTotpAsync(userId, ComputeTotp(secret));
+        await _service.ConfirmTotpAsync(userId, ComputeTotp(secret), "127.0.0.1", "Agent/1.0");
 
         // First login: capture the code, then verify successfully
         var login1 = await _service.LoginFirstFactorAsync(
@@ -248,7 +281,7 @@ public sealed class MfaServiceTests : IDisposable
         var userId = await RegisterAndActivateAsync("totp-reuse-challenge@example.com");
         var setup = await _service.SetupTotpAsync(userId);
         var secret = ExtractTotpSecret(setup.QrUri);
-        await _service.ConfirmTotpAsync(userId, ComputeTotp(secret));
+        await _service.ConfirmTotpAsync(userId, ComputeTotp(secret), "127.0.0.1", "Agent/1.0");
 
         var loginResult = await _service.LoginFirstFactorAsync(
             "totp-reuse-challenge@example.com", ValidPassword, "127.0.0.1", "Agent/1.0", "fp1");
@@ -272,7 +305,7 @@ public sealed class MfaServiceTests : IDisposable
         var userId = await RegisterAndActivateAsync("recovery-valid@example.com");
         var setup = await _service.SetupTotpAsync(userId);
         var recoveryCodes = await _service.ConfirmTotpAsync(
-            userId, ComputeTotp(ExtractTotpSecret(setup.QrUri)));
+            userId, ComputeTotp(ExtractTotpSecret(setup.QrUri)), "127.0.0.1", "Agent/1.0");
 
         var loginResult = await _service.LoginFirstFactorAsync(
             "recovery-valid@example.com", ValidPassword, "127.0.0.1", "Agent/1.0", "fp1");
@@ -289,7 +322,7 @@ public sealed class MfaServiceTests : IDisposable
         var userId = await RegisterAndActivateAsync("recovery-reuse@example.com");
         var setup = await _service.SetupTotpAsync(userId);
         var recoveryCodes = await _service.ConfirmTotpAsync(
-            userId, ComputeTotp(ExtractTotpSecret(setup.QrUri)));
+            userId, ComputeTotp(ExtractTotpSecret(setup.QrUri)), "127.0.0.1", "Agent/1.0");
         var plainCode = recoveryCodes.Codes[0];
 
         var login1 = await _service.LoginFirstFactorAsync(
@@ -309,9 +342,9 @@ public sealed class MfaServiceTests : IDisposable
         var userId = await RegisterAndActivateAsync("regen@example.com");
         var setup = await _service.SetupTotpAsync(userId);
         var original = await _service.ConfirmTotpAsync(
-            userId, ComputeTotp(ExtractTotpSecret(setup.QrUri)));
+            userId, ComputeTotp(ExtractTotpSecret(setup.QrUri)), "127.0.0.1", "Agent/1.0");
 
-        var regenerated = await _service.RegenerateRecoveryCodesAsync(userId);
+        var regenerated = await _service.RegenerateRecoveryCodesAsync(userId, "127.0.0.1", "Agent/1.0");
 
         regenerated.Codes.Should().HaveCount(5);
         regenerated.Codes.Should().NotIntersectWith(original.Codes);
@@ -322,7 +355,7 @@ public sealed class MfaServiceTests : IDisposable
     {
         var userId = await RegisterAndActivateAsync("regen-fail@example.com");
 
-        var act = async () => await _service.RegenerateRecoveryCodesAsync(userId);
+        var act = async () => await _service.RegenerateRecoveryCodesAsync(userId, "127.0.0.1", "Agent/1.0");
         await act.Should().ThrowAsync<BedrockValidationException>()
             .WithMessage("*MFA is not enabled*");
     }
@@ -336,7 +369,7 @@ public sealed class MfaServiceTests : IDisposable
     {
         var userId = await RegisterAndActivateAsync("otp-setup@example.com");
 
-        var result = await _service.SetupOtpAsync(userId, MfaMethod.EmailOtp);
+        var result = await _service.SetupOtpAsync(userId, MfaMethod.EmailOtp, "127.0.0.1", "Agent/1.0");
 
         result.Codes.Should().HaveCount(5);
         var cred = _context.UserCredentials.First(c => c.UserId == userId);
@@ -348,7 +381,7 @@ public sealed class MfaServiceTests : IDisposable
     public async Task VerifyMfaAsync_EmailOtpCode_Succeeds()
     {
         var userId = await RegisterAndActivateAsync("otp-verify@example.com");
-        await _service.SetupOtpAsync(userId, MfaMethod.EmailOtp);
+        await _service.SetupOtpAsync(userId, MfaMethod.EmailOtp, "127.0.0.1", "Agent/1.0");
 
         var loginResult = await _service.LoginFirstFactorAsync(
             "otp-verify@example.com", ValidPassword, "127.0.0.1", "Agent/1.0", "fp1");
@@ -367,7 +400,7 @@ public sealed class MfaServiceTests : IDisposable
     {
         var userId = await RegisterAndActivateAsync("otp-invalid@example.com");
 
-        var act = async () => await _service.SetupOtpAsync(userId, MfaMethod.Totp);
+        var act = async () => await _service.SetupOtpAsync(userId, MfaMethod.Totp, "127.0.0.1", "Agent/1.0");
         await act.Should().ThrowAsync<BedrockValidationException>()
             .WithMessage("*Method must be*");
     }
@@ -381,9 +414,9 @@ public sealed class MfaServiceTests : IDisposable
     {
         var userId = await RegisterAndActivateAsync("disable@example.com");
         var setup = await _service.SetupTotpAsync(userId);
-        await _service.ConfirmTotpAsync(userId, ComputeTotp(ExtractTotpSecret(setup.QrUri)));
+        await _service.ConfirmTotpAsync(userId, ComputeTotp(ExtractTotpSecret(setup.QrUri)), "127.0.0.1", "Agent/1.0");
 
-        await _service.DisableMfaAsync(userId);
+        await _service.DisableMfaAsync(userId, "127.0.0.1", "Agent/1.0");
 
         var cred = _context.UserCredentials.First(c => c.UserId == userId);
         cred.MfaEnabled.Should().BeFalse();
@@ -395,8 +428,8 @@ public sealed class MfaServiceTests : IDisposable
     {
         var userId = await RegisterAndActivateAsync("disable-login@example.com");
         var setup = await _service.SetupTotpAsync(userId);
-        await _service.ConfirmTotpAsync(userId, ComputeTotp(ExtractTotpSecret(setup.QrUri)));
-        await _service.DisableMfaAsync(userId);
+        await _service.ConfirmTotpAsync(userId, ComputeTotp(ExtractTotpSecret(setup.QrUri)), "127.0.0.1", "Agent/1.0");
+        await _service.DisableMfaAsync(userId, "127.0.0.1", "Agent/1.0");
 
         var result = await _service.LoginFirstFactorAsync(
             "disable-login@example.com", ValidPassword, "127.0.0.1", "Agent/1.0", "fp1");

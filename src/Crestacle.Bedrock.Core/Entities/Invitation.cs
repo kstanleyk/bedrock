@@ -30,6 +30,15 @@ public sealed class Invitation
 
     public string? TenantId { get; private set; }
 
+    /// <summary>
+    /// Optimistic concurrency token. Without this, two concurrent requests presenting the same
+    /// invitation token can both load the record, both pass <see cref="IsValid"/>, both call
+    /// <see cref="Accept"/>, and both save successfully -- letting a single invitation create
+    /// two independent accounts. Same TOCTOU shape <see cref="StepUpChallenge"/> was already
+    /// given a <c>RowVersion</c> for.
+    /// </summary>
+    public byte[]? RowVersion { get; private set; }
+
     // -------------------------------------------------------------------------
     // Factory
     // -------------------------------------------------------------------------

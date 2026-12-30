@@ -12,13 +12,18 @@ namespace Crestacle.Bedrock.AspNetCore.Models;
 
 public sealed record RegisterRequest(
     [Required, EmailAddress, StringLength(256)] string Email,
-    [Required, StringLength(128)] string Password);
+    [Required, StringLength(128)] string Password,
+    [Phone, StringLength(32)] string? PhoneNumber = null);
 
 public sealed record ConfirmEmailRequest(
     [Required, StringLength(512)] string Token);
 
 public sealed record ResendConfirmationRequest(
     [Required, EmailAddress, StringLength(256)] string Email);
+
+public sealed record VerifyPhoneRequest(
+    [Required, EmailAddress, StringLength(256)] string Email,
+    [Required, StringLength(16)] string Code);
 
 public sealed record LoginRequest(
     [Required, EmailAddress, StringLength(256)] string Email,
@@ -47,6 +52,9 @@ public sealed record ResetPasswordRequest(
 public sealed record ChangePasswordRequest(
     [Required, StringLength(128)] string CurrentPassword,
     [Required, StringLength(128)] string NewPassword);
+
+public sealed record DeleteAccountRequest(
+    [Required, StringLength(128)] string CurrentPassword);
 
 public sealed record ConfirmTotpRequest(
     [Required, StringLength(16)] string Code);

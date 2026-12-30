@@ -26,6 +26,10 @@ internal sealed class OtpCodeConfiguration : IEntityTypeConfiguration<OtpCode>
         builder.Property(e => e.TenantId).HasColumnName("tenant_id").HasMaxLength(64);
         builder.Property(e => e.CreatedAt).HasColumnName("created_at").IsRequired();
 
+        builder.Property(e => e.RowVersion)
+            .HasColumnName("row_version")
+            .IsRowVersion();
+
         builder.HasIndex(e => new { e.UserId, e.Purpose, e.UsedAt, e.InvalidatedAt, e.ExpiresAt })
             .HasDatabaseName("ix_otp_codes_user_purpose_active");
     }

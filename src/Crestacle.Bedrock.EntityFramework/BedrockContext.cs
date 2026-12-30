@@ -64,7 +64,10 @@ public class BedrockContext : DbContext
         // deliberately has no package reference to any specific EF Core provider (a SQL-Server-
         // or SQLite-only consumer shouldn't have to pull in Npgsql transitively).
         if (Database.ProviderName == "Npgsql.EntityFrameworkCore.PostgreSQL")
+        {
             UseNpgsqlXminConcurrency(modelBuilder);
+            UseNpgsqlUniquenessFilters(modelBuilder);
+        }
     }
 
     private static void UseNpgsqlXminConcurrency(ModelBuilder modelBuilder)
@@ -72,7 +75,13 @@ public class BedrockContext : DbContext
         // xmin is a PostgreSQL system column (type xid = uint) that increments on every row
         // update -- mapping it as a shadow concurrency token is the real, DB-enforced
         // equivalent of SQL Server's IsRowVersion().
-        foreach (var entityType in new[] { typeof(UserCredential), typeof(Session), typeof(RefreshToken), typeof(StepUpChallenge) })
+        foreach (var entityType in new[]
+        {
+            typeof(UserCredential), typeof(Session), typeof(RefreshToken), typeof(StepUpChallenge),
+            typeof(MfaChallenge), typeof(MagicLinkToken), typeof(OtpCode), typeof(RecoveryCode),
+            typeof(EmailVerificationToken), typeof(EmailChangeToken), typeof(PasswordResetToken),
+            typeof(Invitation), typeof(PasskeyCredential)
+        })
         {
             modelBuilder.Entity(entityType)
                 .Property<uint>("xmin")
@@ -87,6 +96,29 @@ public class BedrockContext : DbContext
             // harmful once xmin is in play.
             modelBuilder.Entity(entityType).Ignore(nameof(UserCredential.RowVersion));
         }
+    }
+
+    // UserCredentialConfiguration's two partial unique indexes are written in SQL Server's
+    // filter dialect (bracketed identifiers) by default. PostgreSQL quotes identifiers with
+    // double quotes instead, so the same filter string is not portable -- redefine both here
+    // with the correct quoting for this provider, same pattern as the xmin override above.
+    private static void UseNpgsqlUniquenessFilters(ModelBuilder modelBuilder)
+    {
+        modelBuilder.Entity<UserCredential>()
+            .HasIndex(e => new { e.TenantId, e.NormalizedEmail })
+            .HasFilter("\"tenant_id\" IS NOT NULL");
+        modelBuilder.Entity<UserCredential>()
+            .HasIndex(e => e.NormalizedEmail)
+            .HasFilter("\"tenant_id\" IS NULL");
+
+        // Same dialect-portability fix as above, for ExternalIdentityConfiguration's two
+        // partial unique indexes.
+        modelBuilder.Entity<ExternalIdentity>()
+            .HasIndex(e => new { e.TenantId, e.Provider, e.ProviderUserId })
+            .HasFilter("\"tenant_id\" IS NOT NULL");
+        modelBuilder.Entity<ExternalIdentity>()
+            .HasIndex(e => new { e.Provider, e.ProviderUserId })
+            .HasFilter("\"tenant_id\" IS NULL");
     }
 
     private static void ApplyUtcConverters(ModelBuilder modelBuilder)

@@ -25,6 +25,15 @@ public sealed class EmailChangeToken
 
     public string? TenantId { get; private set; }
 
+    /// <summary>
+    /// Optimistic concurrency token. Without this, two concurrent requests presenting the same
+    /// email-change token can both load the record, both pass <see cref="IsValid"/>, both call
+    /// <see cref="MarkUsed"/>, and both save successfully -- defeating single-use enforcement
+    /// of the token. Same TOCTOU shape <see cref="StepUpChallenge"/> was already given a
+    /// <c>RowVersion</c> for.
+    /// </summary>
+    public byte[]? RowVersion { get; private set; }
+
     // -------------------------------------------------------------------------
     // Factory
     // -------------------------------------------------------------------------

@@ -78,22 +78,28 @@ public sealed class ExceptionMiddlewareTests
         context.Response.StatusCode.Should().Be(StatusCodes.Status423Locked);
         body.Success.Should().BeFalse();
         body.Code.Should().Be(BedrockErrorCodes.AccountLocked);
-        body.Errors.Should().ContainSingle(e => e == "Your account has been locked by an administrator. Contact support.");
+        body.Errors.Should().ContainSingle(e => e == "Account is locked.");
         body.Errors.Should().NotContain(e => e.Contains(sentinelLockoutEnd.Year.ToString()));
         body.Errors.Should().NotContain(e => e.Contains(sentinelLockoutEnd.ToString("O")));
     }
 
     [Fact]
-    public async Task InvokeAsync_TimedLockedAccount_StillIncludesLockoutDate()
+    public async Task InvokeAsync_TimedLockedAccount_MessageIsIdenticalToAnAdminLock_NoDistinguishingTheTwo()
     {
-        // Genuine (non-admin) timed lockouts must keep surfacing the real expiry — only the
-        // admin-locked sentinel date is suppressed.
+        // Regression: the message used to differ between an admin lock and a genuine timed
+        // lockout ("Your account has been locked by an administrator..." vs "Account is locked
+        // until {date}."), letting a caller trivially distinguish the two from the response body
+        // alone -- directly undermining the Retry-After header's own cap on that same
+        // distinction. Both cases must now produce the exact same generic message, and the real
+        // expiry date must never appear in the body either way (Retry-After is the only place a
+        // caller can learn an approximate wait time).
         var lockoutEnd = DateTime.UtcNow.AddMinutes(15);
 
         var (context, body) = await InvokeAsync(
             _ => throw new BedrockAccountLockedException(lockoutEnd, isAdminLocked: false));
 
         context.Response.StatusCode.Should().Be(StatusCodes.Status423Locked);
-        body.Errors.Should().ContainSingle(e => e == $"Account is locked until {lockoutEnd:O}.");
+        body.Errors.Should().ContainSingle(e => e == "Account is locked.");
+        body.Errors.Should().NotContain(e => e.Contains(lockoutEnd.ToString("O")));
     }
 }

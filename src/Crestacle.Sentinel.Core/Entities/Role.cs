@@ -55,4 +55,5 @@ public sealed class Role : Entity<Guid>
     public void SetDisplayName(string displayName)       => DisplayName          = displayName;
     public void SetParentRole(Guid? parentRoleId)        => ParentRoleId         = parentRoleId;
     public void SetDualApprovalRequired(bool required)   => RequiresDualApproval = required;
+    public void SetType(RoleType type)                   => Type                 = type;
 }

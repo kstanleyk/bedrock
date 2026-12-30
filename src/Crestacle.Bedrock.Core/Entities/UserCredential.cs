@@ -1,4 +1,5 @@
 using Crestacle.Bedrock.Core.Enumerations;
+using Crestacle.Bedrock.Core.Options;
 
 namespace Crestacle.Bedrock.Core.Entities;
 
@@ -19,11 +20,31 @@ public sealed class UserCredential
     /// <summary>Email address; max 256 chars; unique per tenant.</summary>
     public string Email { get; private set; } = string.Empty;
 
+    /// <summary>
+    /// <see cref="Email"/> upper-invariant, kept in sync with it everywhere it's set
+    /// (<see cref="Create"/>, <see cref="ChangeEmail"/>, <see cref="Anonymize"/>). The real
+    /// per-tenant uniqueness constraint (<c>uq_user_credentials_normalized_email_tenant</c>) is
+    /// on this column, not the raw <see cref="Email"/> column -- every real mail provider treats
+    /// the local part case-insensitively, but a plain unique index on <see cref="Email"/> would
+    /// not catch "Case@Example.com" and "case@example.com" as the same mailbox.
+    /// </summary>
+    public string NormalizedEmail { get; private set; } = string.Empty;
+
     /// <summary>Argon2id password hash; max 512 chars.</summary>
     public string PasswordHash { get; private set; } = string.Empty;
 
     /// <summary>True once the email verification token is consumed.</summary>
     public bool EmailConfirmed { get; private set; }
+
+    /// <summary>
+    /// E.164 phone number; max 32 chars; optional — not every consuming application collects
+    /// one at registration, and unlike <see cref="Email"/> this is never a login identifier, so
+    /// it carries no uniqueness constraint of its own.
+    /// </summary>
+    public string? PhoneNumber { get; private set; }
+
+    /// <summary>True once the phone-verification OTP (<see cref="Enumerations.OtpPurpose.PhoneVerification"/>) is consumed.</summary>
+    public bool PhoneConfirmed { get; private set; }
 
     /// <summary>Lifecycle status of this credential.</summary>
     public AccountStatus Status { get; private set; }
@@ -45,6 +66,15 @@ public sealed class UserCredential
 
     /// <summary>UTC end of lockout window; null means not locked.</summary>
     public DateTime? LockoutEnd { get; private set; }
+
+    /// <summary>
+    /// Count of consecutive timed lockout cycles (via <see cref="RecordFailedLogin"/>) since the
+    /// last successful login or admin unlock. Incremented regardless of lockout mode, but only
+    /// consulted to compute the escalating duration in
+    /// <see cref="Enumerations.LockoutMode.Progressive"/> mode — harmless and otherwise unread in
+    /// <see cref="Enumerations.LockoutMode.Fixed"/> mode.
+    /// </summary>
+    public int LockoutCycles { get; private set; }
 
     /// <summary>
     /// True when the active lockout was set by an administrator via <see cref="AdminLock"/>
@@ -87,7 +117,8 @@ public sealed class UserCredential
         Guid userId,
         string email,
         string passwordHash,
-        string? tenantId = null)
+        string? tenantId = null,
+        string? phoneNumber = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(email);
         ArgumentException.ThrowIfNullOrWhiteSpace(passwordHash);
@@ -98,7 +129,9 @@ public sealed class UserCredential
             Id = Guid.NewGuid(),
             UserId = userId,
             Email = email,
+            NormalizedEmail = email.ToUpperInvariant(),
             PasswordHash = passwordHash,
+            PhoneNumber = phoneNumber,
             Status = AccountStatus.PendingVerification,
             TenantId = tenantId,
             CreatedAt = now,
@@ -119,23 +152,59 @@ public sealed class UserCredential
     }
 
     /// <summary>
-    /// Increments the failed login counter; locks the account when the threshold is reached.
+    /// Marks the phone number as confirmed. Deliberately does not touch <see cref="Status"/> —
+    /// unlike <see cref="ConfirmEmail"/>, phone verification is not this library's primary
+    /// activation gate (nothing in <c>LoginFirstFactorAsync</c> et al. checks
+    /// <see cref="AccountStatus.PendingVerification"/>; only <see cref="IsSuspended"/> ever
+    /// blocks login), so a consumer that verifies phone instead of email must not have this
+    /// silently flip the account to <see cref="AccountStatus.Active"/> on its behalf.
     /// </summary>
-    public void RecordFailedLogin(int maxAttempts, TimeSpan lockoutDuration)
+    public void ConfirmPhone()
+    {
+        PhoneConfirmed = true;
+        UpdatedAt = DateTime.UtcNow;
+    }
+
+    /// <summary>
+    /// Increments the failed login counter; locks the account when the threshold is reached.
+    /// On <paramref name="options"/>.<see cref="LockoutOptions.Mode"/> ==
+    /// <see cref="LockoutMode.Progressive"/>, each repeat lockout cycle (one that starts a fresh
+    /// count of failures, i.e. the account was previously locked and either expired or was reset)
+    /// doubles the previous lockout duration instead of repeating the same flat
+    /// <see cref="LockoutOptions.Duration"/> — see <see cref="LockoutMode.Progressive"/>'s own
+    /// remarks for why. <see cref="FailedLoginAttempts"/> resets to 0 the moment a lockout is
+    /// triggered (not just on success), so the next cycle requires a fresh
+    /// <see cref="LockoutOptions.MaxFailedAttempts"/> failures rather than re-locking on the very
+    /// next wrong guess once the previous lockout window expires.
+    /// </summary>
+    public void RecordFailedLogin(LockoutOptions options)
     {
         FailedLoginAttempts++;
-        if (FailedLoginAttempts >= maxAttempts)
+        if (FailedLoginAttempts >= options.MaxFailedAttempts)
         {
-            LockoutEnd = DateTime.UtcNow.Add(lockoutDuration);
+            FailedLoginAttempts = 0;
+            LockoutCycles++;
+            LockoutEnd = DateTime.UtcNow.Add(ComputeLockoutDuration(options));
             Status = AccountStatus.Locked;
         }
         UpdatedAt = DateTime.UtcNow;
+    }
+
+    private TimeSpan ComputeLockoutDuration(LockoutOptions options)
+    {
+        if (options.Mode != LockoutMode.Progressive)
+            return options.Duration;
+
+        var scaledTicks = options.ProgressiveBaseDuration.Ticks * Math.Pow(2, Math.Max(0, LockoutCycles - 1));
+        var cappedTicks = Math.Min(scaledTicks, options.ProgressiveMaxDuration.Ticks);
+        return TimeSpan.FromTicks((long)cappedTicks);
     }
 
     /// <summary>Resets the failed login counter and clears any active lockout.</summary>
     public void RecordSuccessfulLogin()
     {
         FailedLoginAttempts = 0;
+        LockoutCycles = 0;
         LockoutEnd = null;
         IsAdminLocked = false;
         if (Status == AccountStatus.Locked)
@@ -143,12 +212,20 @@ public sealed class UserCredential
         UpdatedAt = DateTime.UtcNow;
     }
 
-    /// <summary>Replaces the password hash and records the change timestamp.</summary>
+    /// <summary>
+    /// Replaces the password hash and records the change timestamp. Also clears any admin-forced
+    /// expiry (<see cref="ExpirePassword"/>) -- without this, setting a brand-new password could
+    /// never actually clear <see cref="IsPasswordExpired"/> (nothing else writes
+    /// <see cref="PasswordExpiresAt"/> back to null), permanently locking the account out of
+    /// every password-based login with no recovery path through self-service reset,
+    /// forgot-password, or even a second admin password reset.
+    /// </summary>
     public void SetPassword(string newHash)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(newHash);
         PasswordHash = newHash;
         PasswordChangedAt = DateTime.UtcNow;
+        PasswordExpiresAt = null;
         UpdatedAt = DateTime.UtcNow;
     }
 
@@ -220,6 +297,7 @@ public sealed class UserCredential
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(newEmail);
         Email = newEmail;
+        NormalizedEmail = newEmail.ToUpperInvariant();
         UpdatedAt = DateTime.UtcNow;
     }
 
@@ -243,6 +321,7 @@ public sealed class UserCredential
         LockoutEnd = null;
         IsAdminLocked = false;
         FailedLoginAttempts = 0;
+        LockoutCycles = 0;
         if (Status == AccountStatus.Locked)
             Status = AccountStatus.Active;
         UpdatedAt = DateTime.UtcNow;
@@ -262,6 +341,7 @@ public sealed class UserCredential
     public void Anonymize()
     {
         Email = $"deleted-{UserId}@bedrock.invalid";
+        NormalizedEmail = Email.ToUpperInvariant();
         PasswordHash = string.Empty;
         TotpSecretEncrypted = null;
         TotpConfirmed = false;
@@ -280,4 +360,18 @@ public sealed class UserCredential
 
     /// <summary>Returns true if the password expiry date is in the past.</summary>
     public bool IsPasswordExpired() => PasswordExpiresAt.HasValue && PasswordExpiresAt.Value < DateTime.UtcNow;
+
+    /// <summary>
+    /// True when this credential has been administratively suspended or anonymized
+    /// (<see cref="Anonymize"/>) and must not be usable to authenticate by ANY method.
+    /// <see cref="IsLockedOut"/> is a separate, time-bound concept (tracked via
+    /// <see cref="LockoutEnd"/>) with its own richer exception (carrying the real/sentinel
+    /// expiry and <see cref="IsAdminLocked"/>) -- every login-capable path must check BOTH,
+    /// not just <see cref="IsLockedOut"/>. This check exists because five separate omissions of
+    /// it (one per auth modality: password/MFA/magic-link, refresh, API key, passkey, external
+    /// login) were each independently found and fixed one at a time before this single named
+    /// property replaced the pattern of inlining <c>Status == AccountStatus.Suspended</c> (or
+    /// forgetting to) at each call site.
+    /// </summary>
+    public bool IsSuspended => Status == AccountStatus.Suspended;
 }

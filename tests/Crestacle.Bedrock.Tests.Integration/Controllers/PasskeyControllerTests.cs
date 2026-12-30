@@ -139,6 +139,44 @@ public sealed class PasskeyControllerTests : IDisposable
     }
 
     [Fact]
+    public async Task CompleteAuthentication_AfterAccountIsAnonymized_Returns423NotTokens()
+    {
+        // Regression: AnonymizeAsync (GDPR/CCPA "delete my account") never touches passkey
+        // credentials, and this path previously checked only IsLockedOut() -- which Anonymize()
+        // never sets -- so a user who erased their account could still fully re-authenticate via
+        // a registered passkey and mint a brand-new session.
+        var email = "pk-auth-anonymized@example.com";
+        var token = await RegisterActivateAndLoginAsync(email);
+        UseBearer(token);
+
+        await _client.PostAsync("/api/bedrock/passkeys/register/begin", null);
+        await _client.PostAsJsonAsync(
+            "/api/bedrock/passkeys/register/complete",
+            new CompletePasskeyRegistrationRequest(
+                FakeFido2.BuildFakeAttestationResponseJson(), null));
+
+        var deleteRequest = new HttpRequestMessage(HttpMethod.Delete, "/api/bedrock/account")
+        {
+            Content = JsonContent.Create(new DeleteAccountRequest(ValidPassword)),
+        };
+        var deleteResponse = await _client.SendAsync(deleteRequest);
+        deleteResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        ClearBearer();
+
+        await _client.PostAsJsonAsync(
+            "/api/bedrock/passkeys/authenticate/begin",
+            new BeginPasskeyAuthenticationRequest(email));
+
+        var authResponse = await _client.PostAsJsonAsync(
+            "/api/bedrock/passkeys/authenticate/complete",
+            new CompletePasskeyAuthenticationRequest(
+                FakeFido2.BuildFakeAssertionResponseJson()));
+
+        authResponse.StatusCode.Should().Be(HttpStatusCode.Locked,
+            "an anonymized account's registered passkey must not be usable to mint a new session");
+    }
+
+    [Fact]
     public async Task CompleteAuthentication_RefreshCookie_HonorsConfiguredSameSitePolicy()
     {
         // SessionOptions.RefreshCookieSameSite defaults to None -- this controller previously

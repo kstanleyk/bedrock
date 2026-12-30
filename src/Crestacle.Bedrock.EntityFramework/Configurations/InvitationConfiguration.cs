@@ -22,6 +22,10 @@ internal sealed class InvitationConfiguration : IEntityTypeConfiguration<Invitat
         builder.Property(e => e.AcceptedAt).HasColumnName("accepted_at");
         builder.Property(e => e.TenantId).HasColumnName("tenant_id").HasMaxLength(64);
 
+        builder.Property(e => e.RowVersion)
+            .HasColumnName("row_version")
+            .IsRowVersion();
+
         builder.HasIndex(e => e.TokenHash)
             .IsUnique()
             .HasDatabaseName("uq_invitations_hash");

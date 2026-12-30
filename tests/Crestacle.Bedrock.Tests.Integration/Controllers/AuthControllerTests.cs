@@ -248,6 +248,33 @@ public sealed class AuthControllerTests : IDisposable
     }
 
     [Fact]
+    public async Task Login_SetRefreshCookie_PathAttributeActuallyCoversTheRefreshRoute()
+    {
+        // Regression: the default SessionOptions.RefreshCookiePath ("/api/v1/auth") did not
+        // actually match AddBedrockControllers's real compiled default basePath ("api/bedrock"),
+        // so a genuine browser cookie jar would never send the refresh cookie back on
+        // "/api/bedrock/auth/refresh" -- cookie-based refresh silently failed out of the box.
+        // This test checks the real RFC 6265 Path-prefix relationship directly, since this
+        // project's own GetRefreshCookieValue/SetRefreshCookie helpers manually copy the cookie
+        // value forward and never exercise Path matching at all -- exactly why this went
+        // uncaught by every other passing test.
+        var email = "ctrl-refresh-cookie-path@example.com";
+        await RegisterAndActivateAsync(email);
+
+        var loginResponse = await _client.PostAsJsonAsync(
+            "/api/bedrock/auth/login", new LoginRequest(email, ValidPassword));
+
+        var cookiePath = loginResponse.GetRefreshCookiePath();
+        cookiePath.Should().NotBeNullOrEmpty();
+
+        const string refreshRouteAbsolutePath = "/api/bedrock/auth/refresh";
+        refreshRouteAbsolutePath.Should().StartWith(cookiePath!,
+            "a real browser only sends the cookie back on requests whose path starts with the " +
+            "cookie's own Path attribute -- if the refresh route isn't under it, cookie-based " +
+            "refresh is silently broken no matter what this test suite's manual-copy helpers show");
+    }
+
+    [Fact]
     public async Task Refresh_InvalidToken_Returns400()
     {
         var response = await _client.PostAsJsonAsync(

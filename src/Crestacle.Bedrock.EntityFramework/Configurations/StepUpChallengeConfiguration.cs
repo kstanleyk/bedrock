@@ -22,6 +22,7 @@ internal sealed class StepUpChallengeConfiguration : IEntityTypeConfiguration<St
         builder.Property(e => e.CodeHash).HasColumnName("code_hash").HasMaxLength(128);
         builder.Property(e => e.ExpiresAt).HasColumnName("expires_at").IsRequired();
         builder.Property(e => e.UsedAt).HasColumnName("used_at");
+        builder.Property(e => e.VerifiedAt).HasColumnName("verified_at");
         builder.Property(e => e.IpAddress).HasColumnName("ip_address").HasMaxLength(45).IsRequired();
         builder.Property(e => e.TenantId).HasColumnName("tenant_id").HasMaxLength(64);
         builder.Property(e => e.CreatedAt).HasColumnName("created_at").IsRequired();

@@ -47,6 +47,22 @@ public sealed record BedrockRealm
     /// </summary>
     public required TimeSpan RefreshTokenExpiry { get; init; }
 
-    /// <summary>Overrides <c>BedrockOptions.Email.FrontendBaseUrl</c> for this realm.</summary>
+    /// <summary>
+    /// Intended to override <c>BedrockOptions.Email.FrontendBaseUrl</c> for this realm, but
+    /// currently does NOT — <b>known gap, not yet wired up</b>. Every email-link builder
+    /// (<c>CredentialService.BuildVerificationUrl</c>/<c>BuildPasswordResetUrl</c>/
+    /// <c>BuildEmailChangeUrl</c>/<c>BuildMagicLinkUrl</c>, and <c>InvitationService</c>'s own
+    /// invitation-link builder) reads <c>BedrockOptions.Email.FrontendBaseUrl</c> directly and
+    /// never resolves a realm via <see cref="Interfaces.Services.IBedrockRealmProvider"/> at
+    /// all — unlike every other property on this type, all of which are genuinely realm-scoped.
+    /// A multi-realm deployment setting this per realm (e.g. a different frontend per
+    /// brand/user-population) will see every verification/reset/email-change/magic-link/
+    /// invitation email link to the single global default regardless of which realm handled
+    /// the request. Still required here (not removed) because the realm concept is a
+    /// legitimate fit for a per-realm frontend, unlike e.g. a cookie `Path` (which can't
+    /// meaningfully vary — see <c>SessionOptions.RefreshCookiePath</c>'s own doc comment);
+    /// wiring this through the email builders above is tracked as follow-up work, not
+    /// something this property's mere presence should be taken to mean already works.
+    /// </summary>
     public required string FrontendBaseUrl { get; init; }
 }

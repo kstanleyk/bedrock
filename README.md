@@ -72,6 +72,7 @@ All auth endpoints are now available under `api/bedrock/` — see the [API refer
 - [Configuration reference](docs/configuration-reference.md) — all options with defaults
 - [API reference](docs/api-reference.md) — all HTTP endpoints
 - [Security guide](docs/security.md) — production hardening checklist
+- [Application hardening checklist](docs/application-hardening-checklist.md) — for code *you* write on top of Bedrock/Sentinel, generalized across the product family from a real pentest
 - [Multi-tenancy](docs/multi-tenancy.md) — tenant isolation setup
 - [Quality roadmap](docs/quality-roadmap.md) — known defects and the phased plan to close them
 - [Features roadmap](docs/features-roadmap.md) — capability gaps and proposed additions

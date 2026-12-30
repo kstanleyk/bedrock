@@ -1,5 +1,6 @@
 using Crestacle.Bedrock.AspNetCore;
 using Crestacle.Bedrock.AspNetCore.Extensions;
+using Crestacle.Bedrock.Core.Defaults;
 using Crestacle.Bedrock.Core.Interfaces.Services;
 using Crestacle.Bedrock.EntityFramework;
 using Crestacle.Bedrock.EntityFramework.Extensions;
@@ -42,9 +43,16 @@ public static class DependencyInjection
 
         // Replace Sentinel's NullTenantContext with an adapter that reads from Bedrock's
         // ITenantContext, ensuring both libraries see the same tenant on every request.
+        //
+        // Bedrock's own ITenantContext is opt-in -- AddBedrockAspNetCore()/AddBedrockEntityFramework()
+        // never register one by default, only the host's explicit WithTenantContext<T>() does (see
+        // BedrockContext, which falls back to NullTenantContext the same way). Using
+        // GetRequiredService here would make every single-tenant Bedrock+Sentinel app -- the
+        // documented "no action required" default -- throw on the first permission check. Fall back
+        // to Bedrock's own NullTenantContext default instead, matching BedrockContext's tolerance.
         builder.Services.RemoveAll<SentinelTenant>();
         builder.Services.AddScoped<SentinelTenant>(sp =>
-            new BedrockTenantContextAdapter(sp.GetRequiredService<BedrockTenant>()));
+            new BedrockTenantContextAdapter(sp.GetService<BedrockTenant>() ?? new NullTenantContext()));
 
         return builder;
     }
@@ -68,6 +76,30 @@ public static class DependencyInjection
         // Replace the default NullBedrockClaimsEnricher registered by AddBedrockAspNetCore().
         builder.Services.RemoveAll<IBedrockClaimsEnricher>();
         builder.Services.AddScoped<IBedrockClaimsEnricher, SentinelClaimsEnricher>();
+
+        return builder;
+    }
+
+    /// <summary>
+    /// Registers a <see cref="SentinelProfileClaimsEnricher"/> that embeds the user's name,
+    /// MFA status, and role names into every issued JWT -- without the per-permission claims
+    /// <see cref="WithPermissionClaims"/> adds.
+    /// </summary>
+    /// <remarks>
+    /// Use this when your app needs the caller's name/MFA/role on every token but does not want
+    /// one claim per granted permission inflating token size (large permission sets can push a
+    /// JWT past a reverse proxy's default header-buffer size). Permissions stay available via
+    /// <c>GET api/auth/permissions/me</c> regardless -- <c>[MustHavePermission]</c> never depends
+    /// on token claims. Mutually exclusive with <see cref="WithPermissionClaims"/>: whichever is
+    /// called last wins, since both replace the single registered <see cref="IBedrockClaimsEnricher"/>.
+    /// </remarks>
+    /// <param name="builder">The <see cref="IBedrockBuilder"/> after <c>AddSentinel()</c>.</param>
+    /// <returns>The same builder for further chaining.</returns>
+    public static IBedrockBuilder WithProfileClaims(this IBedrockBuilder builder)
+    {
+        // Replace the default NullBedrockClaimsEnricher registered by AddBedrockAspNetCore().
+        builder.Services.RemoveAll<IBedrockClaimsEnricher>();
+        builder.Services.AddScoped<IBedrockClaimsEnricher, SentinelProfileClaimsEnricher>();
 
         return builder;
     }

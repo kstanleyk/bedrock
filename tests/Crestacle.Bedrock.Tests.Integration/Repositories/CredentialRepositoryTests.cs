@@ -1,4 +1,5 @@
 using Crestacle.Bedrock.Core.Entities;
+using Crestacle.Bedrock.Core.Exceptions;
 using Crestacle.Bedrock.Core.Interfaces.Repositories;
 using Crestacle.Bedrock.EntityFramework;
 using Crestacle.Bedrock.EntityFramework.Extensions;
@@ -66,6 +67,34 @@ public sealed class CredentialRepositoryTests : IDisposable
     }
 
     [Fact]
+    public async Task GetByEmailAsync_DifferentCasing_StillFindsTheSameCredential()
+    {
+        var credential = UserCredential.Create(Guid.NewGuid(), "CaseTest@Example.com", "hash");
+        await _repo.AddAsync(credential);
+        await _uow.SaveChangesAsync();
+
+        var result = await _repo.GetByEmailAsync("casetest@example.com");
+
+        result.Should().NotBeNull(
+            "every real mail provider treats the address as the identical mailbox regardless of case");
+        result!.UserId.Should().Be(credential.UserId);
+    }
+
+    [Fact]
+    public async Task ExistsByEmailAsync_DifferentCasing_ReturnsTrue()
+    {
+        var credential = UserCredential.Create(Guid.NewGuid(), "DupeCheck@Example.com", "hash");
+        await _repo.AddAsync(credential);
+        await _uow.SaveChangesAsync();
+
+        var exists = await _repo.ExistsByEmailAsync("dupecheck@EXAMPLE.com");
+
+        exists.Should().BeTrue(
+            "a case-insensitive duplicate-registration check must catch a differently-cased variant " +
+            "of an already-registered address, not just an exact byte-for-byte match");
+    }
+
+    [Fact]
     public async Task ExistsByEmailAsync_AfterAdd_ReturnsTrue()
     {
         var credential = UserCredential.Create(Guid.NewGuid(), "exists@example.com", "hash");
@@ -83,6 +112,25 @@ public sealed class CredentialRepositoryTests : IDisposable
         var exists = await _repo.ExistsByEmailAsync("nobody@example.com");
 
         exists.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task SaveChangesAsync_TwoDifferentlyCasedDuplicateEmails_ThrowsValidationNotRawDbException()
+    {
+        // Simulates the losing side of a race where ExistsByEmailAsync's read-then-write check
+        // already passed for both callers before either committed -- the real backstop is the
+        // NormalizedEmail unique index, and BedrockUnitOfWork must translate the resulting
+        // DbUpdateException into the same BedrockValidationException the up-front check throws,
+        // not let a raw EF/ADO exception escape as an unhandled 500.
+        var first = UserCredential.Create(Guid.NewGuid(), "Dup@Example.com", "hash1");
+        var second = UserCredential.Create(Guid.NewGuid(), "dup@example.com", "hash2");
+        await _repo.AddAsync(first);
+        await _repo.AddAsync(second);
+
+        var act = async () => await _uow.SaveChangesAsync();
+
+        await act.Should().ThrowAsync<BedrockValidationException>()
+            .WithMessage("*already registered*");
     }
 
     public void Dispose()

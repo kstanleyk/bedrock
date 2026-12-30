@@ -155,11 +155,13 @@ Exchanges a refresh token for a new access/refresh token pair. The old refresh t
 The refresh token is normally delivered and read back via an `HttpOnly`, `Secure` cookie
 (`Login`/`Refresh`/`Verify2FA`/passkey-login all set it; `Refresh`/`Revoke` both read it from
 `Request.Cookies` first, falling back to `refreshToken` in the JSON body if the cookie is absent).
-The cookie's name and `Path` come from `SessionOptions.RefreshCookieName` /
-`SessionOptions.RefreshCookiePath` (realm-scoped — resolved per request from the `Host` header via
-`IBedrockRealmProvider`, falling back to the base options when the host doesn't match a configured
-realm); its `SameSite` attribute comes from `SessionOptions.RefreshCookieSameSite`
-(`Strict`/`Lax`/`None`, default `None`) and is **not** realm-scoped — one value applies to every
+The cookie's name comes from `SessionOptions.RefreshCookieName` (realm-scoped — resolved per
+request from the `Host` header via `IBedrockRealmProvider`, falling back to the base option when
+the host doesn't match a configured realm). Its `Path` comes from `SessionOptions.RefreshCookiePath`
+and is **not** realm-scoped — `BedrockRealm` has no `RefreshCookiePath` property at all, since the
+built-in controllers mount at the same route regardless of which realm handled the request, so a
+single global `Path` is correct. Its `SameSite` attribute comes from `SessionOptions.RefreshCookieSameSite`
+(`Strict`/`Lax`/`None`, default `None`) and is likewise **not** realm-scoped — one value applies to every
 realm in a given deployment. See `docs/configuration-reference.md`'s `SessionOptions` entry for the
 full default rationale.
 
@@ -815,8 +817,8 @@ unlike every endpoint above, they do **not** honour the configurable Bedrock bas
 
 Every endpoint requires `[MustHavePermission(feature, action)]` (built-in features:
 `SentinelFeature.User`, `.Role`, `.Audit`; actions: `AppAction.Create/Read/Update/Delete`) except
-`GET api/auth/permissions/me`, which only requires an authenticated user (`[Authorize]`) since it
-returns the caller's own permissions.
+`GET api/auth/permissions/me` and `GET api/auth/profile/me`, which only require an authenticated
+user (`[Authorize]`) since they return data about the caller themselves.
 
 ### List users
 
@@ -910,6 +912,32 @@ GET api/auth/permissions/me
 
 Requires only an authenticated caller (no specific permission). Returns the full permission-ID set
 held by the current user, resolved the same way `PermissionAuthorizationHandler` resolves it.
+
+### Get my profile
+
+```
+GET api/auth/profile/me
+```
+
+Requires only an authenticated caller (no specific permission). Returns the caller's own profile,
+resolved from the database rather than from JWT claims — works regardless of whether the issuing
+app registered `.WithProfileClaims()`, `.WithPermissionClaims()`, or neither. See
+`docs/integrations/sentinel.md` → "Embedding only profile claims (no permissions)" for when to use
+this instead of (or alongside) claims-based profile data.
+
+**Response**
+```json
+{
+  "email": "jane.doe@example.com",
+  "fullName": "Jane Doe",
+  "roles": ["HRManager"]
+}
+```
+
+`404 Not Found` if the caller's subject has no corresponding Sentinel user record. Deliberately
+omits Sentinel's internal `User.Id` — it is a separate Guid from the auth subject
+(`sub`/`user_id`) the caller already has on its own access token; see
+`SentinelProfileClaimsEnricher`'s remarks for why the two must never be confused.
 
 ### List pending (dual-approval) assignments
 

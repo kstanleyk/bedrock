@@ -11,7 +11,10 @@ public interface IConsentService
     /// <param name="policyVersion">The version string of the policy being accepted.</param>
     /// <param name="ipAddress">The IP address of the request, stored for audit purposes.</param>
     /// <param name="userAgent">The User-Agent header of the request, stored for audit purposes.</param>
-    /// <param name="tenantId">Optional tenant scope for multi-tenant deployments.</param>
+    /// <param name="tenantId">
+    /// Explicit tenant identifier. When <see langword="null"/> (the default), falls back to the
+    /// ambient <c>ITenantContext</c>'s current tenant, if one is registered.
+    /// </param>
     /// <param name="ct">Cancellation token.</param>
     Task RecordConsentAsync(
         Guid userId,

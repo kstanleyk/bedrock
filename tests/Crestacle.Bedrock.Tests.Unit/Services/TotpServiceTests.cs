@@ -1,8 +1,10 @@
 using Crestacle.Bedrock.AspNetCore.Services;
 using Crestacle.Bedrock.Core.Defaults;
 using Crestacle.Bedrock.Core.Interfaces.Services;
+using Crestacle.Bedrock.EntityFramework.Caching;
 using FluentAssertions;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using OtpNet;
@@ -120,6 +122,8 @@ public sealed class TotpServiceTests
         var cache = Substitute.For<IBedrockCache>();
         cache.ExistsAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
              .Returns(Task.FromResult(false));
+        cache.TryAcquireLockAsync(Arg.Any<string>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
+             .Returns(Task.FromResult(true));
 
         var svc = CreateService(cache);
         var (secret, _) = svc.GenerateTotpSetup("u@test.com", "X");
@@ -146,6 +150,8 @@ public sealed class TotpServiceTests
         var cache = Substitute.For<IBedrockCache>();
         cache.ExistsAsync($"Bedrock:totp-used:{userId}:{code}", Arg.Any<CancellationToken>())
              .Returns(Task.FromResult(true)); // code already used
+        cache.TryAcquireLockAsync(Arg.Any<string>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
+             .Returns(Task.FromResult(true));
 
         var svc = CreateService(cache);
         var (secret, _) = svc.GenerateTotpSetup("u@test.com", "X");
@@ -159,6 +165,33 @@ public sealed class TotpServiceTests
         await cache.DidNotReceive().SetAsync(
             Arg.Any<string>(), Arg.Any<string>(),
             Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task VerifyTotp_ManyGenuinelyConcurrentCallsWithTheSameValidCode_OnlyOneSucceeds()
+    {
+        // Regression: the check-then-set (ExistsAsync then SetAsync, no atomicity between them)
+        // let N concurrent VerifyTotp calls for the SAME userId+code all read "not used yet"
+        // before any of them wrote the used marker -- confirmed live, 20 of 20 concurrent calls
+        // with the same valid code succeeded. Uses the REAL MemoryBedrockCache (backed by a real
+        // IMemoryCache with genuine mutual exclusion in TryAcquireLockAsync), not an NSubstitute
+        // mock, which cannot exercise real contention.
+        using var memoryCache = new MemoryCache(new MemoryCacheOptions());
+        var cache = new MemoryBedrockCache(memoryCache);
+        var svc = CreateService(cache);
+        var (secret, _) = svc.GenerateTotpSetup("u@test.com", "X");
+        var encrypted = svc.EncryptSecret(secret);
+        var code = new Totp(Base32Encoding.ToBytes(secret)).ComputeTotp();
+        var userId = Guid.NewGuid();
+
+        var tasks = Enumerable.Range(0, 20)
+            .Select(_ => Task.Run(() => svc.VerifyTotp(encrypted, code, userId)));
+
+        var results = await Task.WhenAll(tasks);
+
+        results.Count(succeeded => succeeded).Should().Be(1,
+            "only the first of many concurrent replays of the SAME valid code may succeed, " +
+            "not every one of them because the check-then-set raced");
     }
 
     // -------------------------------------------------------------------------

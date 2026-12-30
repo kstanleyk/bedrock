@@ -44,9 +44,27 @@ public sealed class HaveIBeenPwnedPasswordValidator : IPasswordValidator
             if (breached)
                 return (false, [BreachMessage]);
         }
-        catch
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            // fail-open: any exception (network, timeout, parse) → let the password through
+            // HttpClient.Timeout elapsing throws via an INTERNAL CancellationTokenSource linked
+            // to the request -- also an OperationCanceledException, indistinguishable from a
+            // genuine caller cancellation by exception TYPE alone. Checking the CALLER'S OWN
+            // `ct` directly (not the exception's own token) disambiguates: if the caller didn't
+            // ask for this, it's a network-layer timeout against a real, slow third-party API,
+            // not a cancellation -- fail open like any other network error, exactly as
+            // documented. Confirmed live that the 3-second HttpClient.Timeout configured in
+            // WithHaveIBeenPwnedPasswordValidator elapsing against a slow (not even fully down)
+            // HIBP previously threw this straight out of a registration/password-change call
+            // instead of accepting the password, breaking the "never blocks registration"
+            // fail-open contract this class's own doc comment promises.
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // fail-open: any other exception (connection refused, DNS failure, parse error, a
+            // non-2xx HTTP status) → let the password through. A GENUINE caller cancellation --
+            // ct.IsCancellationRequested is true -- propagates like any other cancellation
+            // rather than being reinterpreted as "password accepted": neither catch clause
+            // above matches that case, so it flows through uncaught.
         }
 
         return (true, innerErrors);
@@ -62,7 +80,7 @@ public sealed class HaveIBeenPwnedPasswordValidator : IPasswordValidator
         var prefix = hash[..5];
         var suffix = hash[5..];
 
-        var client = _httpClientFactory.CreateClient("hibp");
+        var client = _httpClientFactory.CreateClient(HaveIBeenPwnedExtensions.HttpClientName);
         var body = await client.GetStringAsync($"/range/{prefix}", ct).ConfigureAwait(false);
 
         // Each line is "<35-char-suffix>:<count>". A case-insensitive search for the suffix

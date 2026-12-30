@@ -4,8 +4,10 @@ using System.Text.Json;
 using Crestacle.Bedrock.AspNetCore.Models;
 using Crestacle.Bedrock.Core.DTOs;
 using Crestacle.Bedrock.Core.Enumerations;
+using Crestacle.Bedrock.Core.Interfaces.Services;
 using Crestacle.Bedrock.Tests.Integration.Infrastructure;
 using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace Crestacle.Bedrock.Tests.Integration.Controllers;
@@ -21,7 +23,8 @@ public sealed class AccountControllerTests : IDisposable
 
     public AccountControllerTests()
     {
-        _server = new BedrockTestServer();
+        _server = new BedrockTestServer(
+            configureServices: s => s.AddScoped<IOtpService, FakeOtpService>());
         _client = _server.Client;
     }
 
@@ -41,7 +44,7 @@ public sealed class AccountControllerTests : IDisposable
         _client.DefaultRequestHeaders.Authorization =
             new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", tokens.AccessToken);
 
-        var deleteResponse = await _client.DeleteAsync("/api/bedrock/account");
+        var deleteResponse = await DeleteAccountAsync(ValidPassword);
         deleteResponse.StatusCode.Should().Be(HttpStatusCode.OK);
 
         _client.DefaultRequestHeaders.Authorization = null;
@@ -68,6 +71,71 @@ public sealed class AccountControllerTests : IDisposable
     {
         var response = await _client.DeleteAsync("/api/bedrock/account");
         response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    [Fact]
+    public async Task DeleteAccount_WrongCurrentPassword_Returns400AndDoesNotDelete()
+    {
+        var email = "account-delete-wrongpw@example.com";
+        await RegisterAndActivateAsync(email);
+        var tokens = await LoginAsync(email);
+
+        _client.DefaultRequestHeaders.Authorization =
+            new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", tokens.AccessToken);
+
+        var deleteResponse = await DeleteAccountAsync("WrongP@ssword9!");
+        _client.DefaultRequestHeaders.Authorization = null;
+
+        deleteResponse.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+
+        // Account must still exist and be able to log in — no partial/incorrect deletion
+        var loginResponse = await _client.PostAsJsonAsync(
+            "/api/bedrock/auth/login",
+            new LoginRequest(email, ValidPassword));
+        loginResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task DeleteAccount_MfaEnabledWithoutStepUp_Returns403AndDoesNotDelete()
+    {
+        var email = "account-delete-mfa-nostepup@example.com";
+        var tokens = await RegisterActivateEnableMfaAndLoginAsync(email);
+
+        _client.DefaultRequestHeaders.Authorization =
+            new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", tokens.AccessToken);
+
+        // Correct current password, but no X-Step-Up-Token header at all.
+        var deleteResponse = await DeleteAccountAsync(ValidPassword);
+        _client.DefaultRequestHeaders.Authorization = null;
+
+        deleteResponse.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+        var loginResponse = await _client.PostAsJsonAsync(
+            "/api/bedrock/auth/login",
+            new LoginRequest(email, ValidPassword));
+        loginResponse.StatusCode.Should().Be(HttpStatusCode.OK,
+            because: "a credential check with no step-up token must not reach AnonymizeAsync for an MFA-enabled account");
+    }
+
+    [Fact]
+    public async Task DeleteAccount_MfaEnabledWithStepUp_Succeeds()
+    {
+        var email = "account-delete-mfa-stepup@example.com";
+        var tokens = await RegisterActivateEnableMfaAndLoginAsync(email);
+
+        _client.DefaultRequestHeaders.Authorization =
+            new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", tokens.AccessToken);
+
+        var stepUpToken = await GetStepUpTokenAsync();
+        var deleteResponse = await DeleteAccountAsync(ValidPassword, stepUpToken);
+        _client.DefaultRequestHeaders.Authorization = null;
+
+        deleteResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var loginResponse = await _client.PostAsJsonAsync(
+            "/api/bedrock/auth/login",
+            new LoginRequest(email, ValidPassword));
+        loginResponse.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 
     // -------------------------------------------------------------------------
@@ -168,6 +236,54 @@ public sealed class AccountControllerTests : IDisposable
     {
         var json = await response.Content.ReadAsStringAsync();
         return JsonSerializer.Deserialize<BedrockResponse<T>>(json, JsonOptions)!;
+    }
+
+    /// <summary>DELETE with a JSON body — <see cref="HttpClient.DeleteAsync(string?)"/> has no content overload.</summary>
+    private async Task<HttpResponseMessage> DeleteAccountAsync(string currentPassword, string? stepUpToken = null)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Delete, "/api/bedrock/account")
+        {
+            Content = JsonContent.Create(new DeleteAccountRequest(currentPassword))
+        };
+        if (stepUpToken is not null)
+            request.Headers.Add("X-Step-Up-Token", stepUpToken);
+
+        return await _client.SendAsync(request);
+    }
+
+    private async Task<LoginResponse> RegisterActivateEnableMfaAndLoginAsync(string email)
+    {
+        await RegisterAndActivateAsync(email);
+
+        var credential = _server.DbContext.UserCredentials.First(c => c.Email == email);
+        credential.EnableMfa(MfaMethod.EmailOtp);
+        await _server.DbContext.SaveChangesAsync();
+
+        var loginResp = await _client.PostAsJsonAsync(
+            "/api/bedrock/auth/login",
+            new LoginRequest(email, ValidPassword));
+        var loginBody = await ReadBedrockResponseAsync<LoginResponse>(loginResp);
+        var challengeToken = loginBody.Data!.ChallengeToken!;
+
+        var mfaResp = await _client.PostAsJsonAsync(
+            "/api/bedrock/auth/verify-2fa",
+            new VerifyMfaRequest(challengeToken, FakeOtpService.FixedCode));
+        var mfaBody = await ReadBedrockResponseAsync<LoginResponse>(mfaResp);
+        return mfaBody.Data!;
+    }
+
+    private async Task<string> GetStepUpTokenAsync()
+    {
+        var initiateResp = await _client.PostAsync("/api/bedrock/step-up/initiate", null);
+        initiateResp.EnsureSuccessStatusCode();
+        var initiateBody = await ReadBedrockResponseAsync<StepUpInitiateResponse>(initiateResp);
+
+        var verifyResp = await _client.PostAsJsonAsync(
+            "/api/bedrock/step-up/verify",
+            new VerifyStepUpRequest(initiateBody.Data!.ChallengeId, FakeOtpService.FixedCode));
+        verifyResp.EnsureSuccessStatusCode();
+        var verifyBody = await ReadBedrockResponseAsync<StepUpVerifyResponse>(verifyResp);
+        return verifyBody.Data!.StepUpToken;
     }
 
     public void Dispose() => _server.Dispose();

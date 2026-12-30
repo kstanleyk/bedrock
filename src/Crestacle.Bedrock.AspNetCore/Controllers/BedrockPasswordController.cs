@@ -38,8 +38,14 @@ public sealed class BedrockPasswordController : ControllerBase
         return Ok(BedrockResponse.Ok());
     }
 
+    /// <summary>
+    /// Changes the authenticated user's password. Always requires the current password; for
+    /// MFA-enabled accounts, also requires a fresh step-up challenge — previously inconsistent
+    /// with <c>2fa/disable</c>, which already required step-up.
+    /// </summary>
     [HttpPost("change-password")]
     [Authorize(Policy = BedrockPolicyNames.Default)]
+    [RequiresStepUpIfMfaEnabled]
     public async Task<ActionResult<BedrockResponse>> ChangePassword(
         [FromBody] ChangePasswordRequest request,
         CancellationToken ct)

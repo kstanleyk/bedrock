@@ -212,4 +212,66 @@ public sealed class StepUpServiceTests
             () => svc.VerifyAsync(UserId, challenge2.Id, "000000", "127.0.0.1", "ua"));
         challenge2.UsedAt.Should().BeNull();
     }
+
+    [Fact]
+    public async Task VerifyAsync_SuccessfulVerification_MarksTheChallengeVerifiedAndRejectsASecondVerifyAttempt()
+    {
+        // Regression (round-15): nothing marked the challenge verified on success -- UsedAt
+        // stayed null until the minted JWT was later redeemed via [RequiresStepUp]'s filter, and
+        // challenge.IsValid checked only UsedAt/expiry. That let VerifyAsync be called again
+        // against the SAME still-unredeemed challenge with another independently-valid code
+        // (e.g. the next TOTP time-step) to mint a SECOND, independent JWT from one approval --
+        // confirmed live. VerifiedAt is the separate, dedicated single-use-at-mint-time gate.
+        var (credential, challenge) = MakeTotpFixture();
+        SetupFixture(credential, challenge, codeIsValid: true);
+        _tokenService.GenerateStepUpToken(challenge.Id, UserId).Returns("token-1", "token-2");
+        var svc = Build();
+
+        var token1 = await svc.VerifyAsync(UserId, challenge.Id, "123456", "127.0.0.1", "ua");
+
+        token1.Should().Be("token-1");
+        challenge.VerifiedAt.Should().NotBeNull("the challenge must be marked verified the moment its JWT is minted");
+        challenge.UsedAt.Should().BeNull(
+            "UsedAt means the minted JWT was REDEEMED at a protected endpoint -- that hasn't happened yet");
+
+        var secondAttempt = () => svc.VerifyAsync(UserId, challenge.Id, "654321", "127.0.0.1", "ua");
+        await secondAttempt.Should().ThrowAsync<BedrockValidationException>()
+            .WithMessage("*expired or already been used*",
+                "a second, independently-valid code must not mint a second JWT from the same approval");
+    }
+
+    [Fact]
+    public async Task InitiateAsync_SuspendedAccount_ThrowsAccountLockedAndDoesNotCreateAChallenge()
+    {
+        // Regression (round-17): neither InitiateAsync nor VerifyAsync checked suspension/
+        // lockout despite both loading the credential and mutating state -- step-up guards
+        // account deletion, password change, MFA-disable, and recovery-code regeneration, exactly
+        // the high-sensitivity actions the suspension gate is meant to block.
+        var credential = UserCredential.Create(UserId, Email, "hash");
+        credential.ConfirmEmail();
+        credential.SetTotpSecret("encrypted-secret");
+        credential.EnableMfa(MfaMethod.Totp);
+        credential.Suspend();
+        _credentialRepo.GetByUserIdAsync(UserId, Arg.Any<CancellationToken>()).Returns(credential);
+
+        var svc = Build();
+        var act = async () => await svc.InitiateAsync(UserId, "127.0.0.1", "ua");
+
+        await act.Should().ThrowAsync<BedrockAccountLockedException>();
+        await _challengeRepo.DidNotReceive().AddAsync(Arg.Any<StepUpChallenge>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task VerifyAsync_SuspendedAccount_ThrowsAccountLockedAndDoesNotMintAToken()
+    {
+        var (credential, challenge) = MakeTotpFixture();
+        SetupFixture(credential, challenge, codeIsValid: true);
+        credential.Suspend();
+
+        var svc = Build();
+        var act = async () => await svc.VerifyAsync(UserId, challenge.Id, "123456", "127.0.0.1", "ua");
+
+        await act.Should().ThrowAsync<BedrockAccountLockedException>();
+        challenge.VerifiedAt.Should().BeNull("a suspended account's challenge must not be marked verified");
+    }
 }

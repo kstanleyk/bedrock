@@ -60,7 +60,8 @@ public sealed class Session
         DateTime expiresAt,
         string? tenantId = null,
         string? accessTokenJti = null,
-        DateTime? accessTokenExpiresAt = null)
+        DateTime? accessTokenExpiresAt = null,
+        Guid? id = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(tokenHash);
         ArgumentException.ThrowIfNullOrWhiteSpace(deviceFingerprint);
@@ -70,7 +71,10 @@ public sealed class Session
         var now = DateTime.UtcNow;
         return new Session
         {
-            Id = Guid.NewGuid(),
+            // Callers that embed the session ID in the access token as the `sid` claim (idle-
+            // timeout enforcement, see SessionOptions.IdleTimeout) must generate this ID BEFORE
+            // issuing the token and pass it in here, so the claim and the persisted row agree.
+            Id = id ?? Guid.NewGuid(),
             UserId = userId,
             TokenHash = tokenHash,
             DeviceFingerprint = deviceFingerprint,
